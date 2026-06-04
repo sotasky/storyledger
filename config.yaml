@@ -1,0 +1,100 @@
+# StoryLedger Configuration
+
+# ─── Input ────────────────────────────────────────────────────────────────────
+input:
+  file: "story_storage/雪中悍刀行.txt"          # Path to the novel text file
+  encoding: "utf-8"
+
+# ─── Chunking ─────────────────────────────────────────────────────────────────
+chunking:
+  # Chapter detection: regex patterns to identify chapter headings
+  # Falls back to token-based splitting if no chapters are detected
+  chapter_patterns:
+    - '第[零一二三四五六七八九十百千万\d]+章'
+    - '第[零一二三四五六七八九十百千万\d]+节'
+    - 'Chapter\s+\d+'
+    - 'CHAPTER\s+\d+'
+  chunk_tokens: 2000          # Max tokens per chunk
+  batch_size: 5               # Number of chunks per batch summary
+
+# ─── LLM ──────────────────────────────────────────────────────────────────────
+llm:
+  # Primary provider: openai | claude | gemini | ollama | openai_compatible
+  provider: "openai_compatible"
+
+  # Rate limiting
+  rate_limit:
+    enabled: true
+    rpm: 35                   # Requests per minute (default 20)
+
+  # Retry & fallback
+  retry:
+    max_attempts: 3           # Retry attempts before fallback
+    backoff_seconds: 5        # Initial backoff, doubles each retry
+
+  # Model fallback
+  fallback:
+    enabled: false            # Set true to enable model fallback chain
+    chain:
+      - provider: "claude"
+        model: "claude-sonnet-4-20250514"
+      - provider: "openai"
+        model: "gpt-4o-mini"
+      - provider: "ollama"
+        model: "llama3"
+
+  # Provider-specific settings
+  providers:
+    claude:
+      model: "claude-sonnet-4-20250514"
+      max_tokens: 4096
+      api_key_env: "ANTHROPIC_API_KEY"   # Env var name for API key
+
+    openai:
+      model: "gpt-4o-mini"
+      max_tokens: 4096
+      api_key_env: "OPENAI_API_KEY"
+      base_url: null           # Override for openai-compatible APIs
+
+    gemini:
+      model: "gemini-1.5-flash"
+      max_tokens: 4096
+      api_key_env: "GEMINI_API_KEY"
+
+    ollama:
+      model: "llama3"
+      max_tokens: 4096
+      base_url: "http://localhost:11434"
+
+    openai_compatible:
+      model: "deepseek-ai/deepseek-v4-pro"
+      max_tokens: 16384
+      api_key_env: "NVIDIA_API_KEY"
+      base_url: "https://integrate.api.nvidia.com/v1"
+
+    deepseek:
+      model: "deepseek-v4-flash"         # or: deepseek-reasoner
+      max_tokens: 4096
+      api_key_env: "DEEPSEEK_API_KEY"
+      base_url: "https://api.deepseek.com/v1"
+ 
+    nvidia:
+      model: "meta/llama-3.1-70b-instruct"   # see: https://build.nvidia.com/explore/discover
+      max_tokens: 4096
+      api_key_env: "NVIDIA_API_KEY"
+      base_url: "https://integrate.api.nvidia.com/v1"
+
+# ─── Output ───────────────────────────────────────────────────────────────────
+output:
+  dir: "output"
+  formats:
+    - "json"
+    - "markdown"
+
+# ─── Progress / Checkpoint ────────────────────────────────────────────────────
+progress:
+  dir: ".progress"
+
+# ─── Logging ──────────────────────────────────────────────────────────────────
+logging:
+  level: "INFO"               # DEBUG | INFO | WARNING | ERROR

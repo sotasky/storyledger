@@ -1,0 +1,9 @@
+# StoryLedger dependencies
+
+# Required
+pyyaml>=6.0
+
+# LLM providers (install only what you use)
+anthropic>=0.25.0          # For Claude
+openai>=1.30.0             # For OpenAI, Ollama, openai-compatible APIs
+google-generativeai>=0.5.0 # For Gemini

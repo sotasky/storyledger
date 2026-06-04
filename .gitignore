@@ -1,0 +1,9 @@
+.progress/
+.vscode/
+.env
+
+output/
+story_storage
+
+
+*.pyc
