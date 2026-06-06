@@ -4,11 +4,11 @@ Anthropic Claude client for StoryLedger.
 
 from typing import Optional
 from storyledger.llm.base import BaseLLMClient, LLMResponse
-from storyledger.config import ProviderConfig
+from storyledger.config import ModelInstance
 
 
 class ClaudeClient(BaseLLMClient):
-    def __init__(self, config: ProviderConfig):
+    def __init__(self, config: ModelInstance):
         try:
             import anthropic
         except ImportError:

@@ -5,7 +5,7 @@ Covers: OpenAI, Ollama, local OpenAI-compatible APIs.
 
 from typing import Optional
 from storyledger.llm.base import BaseLLMClient, LLMResponse
-from storyledger.config import ProviderConfig
+from storyledger.config import ModelInstance
 
 
 class OpenAIClient(BaseLLMClient):
@@ -14,7 +14,7 @@ class OpenAIClient(BaseLLMClient):
     Set base_url in config for Ollama or local servers.
     """
 
-    def __init__(self, config: ProviderConfig, name: str = "openai"):
+    def __init__(self, config: ModelInstance, name: str = "openai"):
         try:
             from openai import OpenAI
         except ImportError:

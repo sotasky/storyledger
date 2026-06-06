@@ -12,10 +12,7 @@ Usage:
 import argparse
 import logging
 import sys
-import os
 from pathlib import Path
-from dotenv import load_dotenv
-
 
 from storyledger.config import Config
 from storyledger.readers.txt import get_reader
@@ -86,15 +83,20 @@ def run(config: Config):
         )
 
         # 4a. Summarize each chunk in this batch
+        # is_chunk_done() checked inside summarize_chunk; already-done chunks load from cache
         for chunk in batch_chunks:
             summarizer.summarize_chunk(chunk)
 
         # 4b. Merge chunk summaries → batch summary
+        # is_batch_summary_done() checked inside summarize_batch; loads from cache if done
         chunk_indices = [c.index for c in batch_chunks]
         batch_summary = summarizer.summarize_batch(batch_idx, chunk_indices)
+        state.mark_batch_summary_done(batch_idx)
 
-        # 4c. Update global Story State
-        summarizer.update_story_state(batch_summary)
+        # 4c. Story State update is intentionally disabled.
+        # Re-enable with:
+        # if not state.is_state_update_done(batch_idx):
+        #     summarizer.update_story_state(batch_summary, batch_index=batch_idx)
 
         logger.info(f"Batch {batch_idx + 1}/{total_batches} complete.")
 
@@ -113,7 +115,8 @@ def run(config: Config):
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def main():
-    load_dotenv()
+    from dotenv import load_dotenv
+    load_dotenv()  # Load environment variables from .env if present
     parser = argparse.ArgumentParser(
         description="StoryLedger: Incremental story graph builder for long-form novels."
     )

@@ -1,75 +1,95 @@
+from __future__ import annotations
+
 """
 LLM Router for StoryLedger.
 
-Responsibilities:
-- Instantiate the correct LLM client based on config
-- Rate limiting (token bucket, default 20 RPM)
-- Retry with exponential backoff
-- Model fallback chain (optional)
+Model registry with peek/pop semantics:
+  - Always use the head model (peek)
+  - On failure: increment fail counter, sleep backoff
+  - When fail counter reaches max_attempts: pop and deregister the head model
+  - If registry is empty: raise RuntimeError and stop
+
+Rate limiting is global across all models (one shared token bucket).
 """
 
 import time
 import logging
+from collections import deque
 from typing import Optional
+
 from storyledger.llm.base import BaseLLMClient, LLMResponse
-from storyledger.config import LLMConfig, ProviderConfig
+from storyledger.config import LLMConfig, ModelInstance
 
 logger = logging.getLogger(__name__)
 
 
-# ── Token Bucket Rate Limiter ─────────────────────────────────────────────────
+# ── Rate Limiter ──────────────────────────────────────────────────────────────
 
 class TokenBucketRateLimiter:
-    """
-    Simple token bucket rate limiter.
-    Allows up to `rpm` requests per minute.
-    Blocks (sleep) when the bucket is empty.
-    """
-
     def __init__(self, rpm: int):
         self.rpm = rpm
-        self._interval = 60.0 / rpm   # seconds per request
-        self._last_request_time: float = 0.0
+        self._interval = 60.0 / rpm
+        self._last: float = 0.0
 
     def acquire(self):
-        """Block until a request slot is available."""
-        now = time.monotonic()
-        elapsed = now - self._last_request_time
-        wait = self._interval - elapsed
+        wait = self._interval - (time.monotonic() - self._last)
         if wait > 0:
             logger.debug(f"Rate limiter: sleeping {wait:.2f}s (RPM={self.rpm})")
             time.sleep(wait)
-        self._last_request_time = time.monotonic()
+        self._last = time.monotonic()
+
+
+# ── Model Registry ────────────────────────────────────────────────────────────
+
+class _ModelEntry:
+    def __init__(self, model: ModelInstance, client: BaseLLMClient):
+        self.model = model
+        self.client = client
+        self.fail_count: int = 0
+
+
+class ModelRegistry:
+    """
+    Ordered registry with peek/pop semantics.
+
+    peek() → always returns the current head entry (same model every time)
+    pop()  → permanently removes the head; next peek() returns the new head
+    """
+
+    def __init__(self):
+        self._queue: deque[_ModelEntry] = deque()
+
+    def register(self, model: ModelInstance, client: BaseLLMClient):
+        self._queue.append(_ModelEntry(model, client))
+
+    def peek(self) -> Optional[_ModelEntry]:
+        return self._queue[0] if self._queue else None
+
+    def pop(self) -> Optional[_ModelEntry]:
+        return self._queue.popleft() if self._queue else None
+
+    def __len__(self):
+        return len(self._queue)
 
 
 # ── Client Factory ────────────────────────────────────────────────────────────
 
-def build_client(provider: str, config: LLMConfig) -> BaseLLMClient:
-    """Instantiate an LLM client for the given provider name."""
+def build_client_for_model(model: ModelInstance) -> BaseLLMClient:
     from storyledger.llm.claude_client import ClaudeClient
     from storyledger.llm.openai_client import OpenAIClient
     from storyledger.llm.gemini_client import GeminiClient
 
-    provider_config = config.get_provider_config(provider)
-
-    if provider == "claude":
-        return ClaudeClient(provider_config)
-    elif provider == "openai":
-        return OpenAIClient(provider_config, name="openai")
-    elif provider == "gemini":
-        return GeminiClient(provider_config)
-    elif provider == "ollama":
-        return OpenAIClient(provider_config, name="ollama")
-    elif provider == "deepseek":
-        return OpenAIClient(provider_config, name="deepseek")
-    elif provider == "nvidia":
-        return OpenAIClient(provider_config, name="nvidia")
-    elif provider == "openai_compatible":
-        return OpenAIClient(provider_config, name="openai_compatible")
+    p = model.provider
+    if p == "claude":
+        return ClaudeClient(model)
+    elif p == "gemini":
+        return GeminiClient(model)
+    elif p in ("openai", "deepseek", "nvidia", "ollama", "openai_compatible", "dashscope"):
+        return OpenAIClient(model)
     else:
         raise ValueError(
-            f"Unknown provider: '{provider}'. "
-            f"Supported: claude, openai, gemini, ollama, openai_compatible"
+            f"Unknown provider '{p}' in model id '{model.id}'. "
+            f"Supported: claude, openai, deepseek, nvidia, gemini, ollama, openai_compatible"
         )
 
 
@@ -77,77 +97,84 @@ def build_client(provider: str, config: LLMConfig) -> BaseLLMClient:
 
 class LLMRouter:
     """
-    Routes LLM requests through rate limiting, retry, and fallback.
+    Routes requests through a ModelRegistry using peek/pop semantics.
 
-    Usage:
-        router = LLMRouter(config.llm)
-        response = router.complete(prompt, system=system_prompt)
+    Per request:
+      1. peek() the head model
+      2. Try the request
+      3a. Success → reset fail counter, return response
+      3b. Failure → increment fail counter + backoff sleep
+          if fail_count >= max_attempts → pop() and deregister head model
+      4. If registry empty → RuntimeError
     """
 
     def __init__(self, llm_config: LLMConfig):
         self._config = llm_config
-        self._primary_provider = llm_config.provider
+        self._registry = ModelRegistry()
 
-        # Rate limiter
         if llm_config.rate_limit.enabled:
-            self._rate_limiter = TokenBucketRateLimiter(llm_config.rate_limit.rpm)
+            self._rate_limiter: Optional[TokenBucketRateLimiter] = \
+                TokenBucketRateLimiter(llm_config.rate_limit.rpm)
             logger.info(f"Rate limiter enabled: {llm_config.rate_limit.rpm} RPM")
         else:
             self._rate_limiter = None
 
-        # Build primary client
-        self._primary_client = build_client(self._primary_provider, llm_config)
+        for model in llm_config.models:
+            try:
+                client = build_client_for_model(model)
+                self._registry.register(model, client)
+                logger.info(f"Model registered: {model.id}")
+            except Exception as e:
+                logger.warning(f"Could not init model '{model.id}': {e} — skipped.", e)
 
-        # Build fallback clients (only if enabled)
-        self._fallback_clients: list[BaseLLMClient] = []
-        if llm_config.fallback.enabled:
-            for entry in llm_config.fallback.chain:
-                provider = entry.get("provider")
-                if provider == self._primary_provider:
-                    continue  # skip duplicate of primary
-                try:
-                    client = build_client(provider, llm_config)
-                    self._fallback_clients.append(client)
-                    logger.info(f"Fallback client registered: {provider}")
-                except Exception as e:
-                    logger.warning(f"Could not init fallback provider '{provider}': {e}")
+        if len(self._registry) == 0:
+            raise RuntimeError(
+                "No usable models could be initialized. Check your config and API keys."
+            )
 
     def complete(self, prompt: str, system: Optional[str] = None) -> LLMResponse:
-        """
-        Send a prompt with retry + fallback handling.
-        """
-        clients = [self._primary_client] + self._fallback_clients
+        retry_cfg = self._config.retry
 
-        last_error: Exception = None
-        for client_idx, client in enumerate(clients):
-            is_fallback = client_idx > 0
-            if is_fallback:
-                logger.warning(
-                    f"Falling back to provider: {client.provider_name}"
+        while True:
+            entry = self._registry.peek()
+            if entry is None:
+                raise RuntimeError(
+                    "All models have been deregistered after repeated failures. "
+                    "Check your API keys and model availability."
                 )
 
-            for attempt in range(1, self._config.retry.max_attempts + 1):
-                try:
-                    if self._rate_limiter:
-                        self._rate_limiter.acquire()
+            try:
+                if self._rate_limiter:
+                    self._rate_limiter.acquire()
 
-                    logger.debug(
-                        f"LLM request | provider={client.provider_name} "
-                        f"attempt={attempt}/{self._config.retry.max_attempts}"
-                    )
-                    response = client.complete(prompt, system=system)
-                    return response
+                logger.debug(f"LLM request | model={entry.model.id} fail_count={entry.fail_count}")
+                response = entry.client.complete(prompt, system=system)
 
-                except Exception as e:
-                    last_error = e
-                    backoff = self._config.retry.backoff_seconds * (2 ** (attempt - 1))
+                # Success: reset fail counter, keep at head
+                if entry.fail_count > 0:
+                    logger.info(f"Model {entry.model.id} recovered after {entry.fail_count} failure(s).")
+                entry.fail_count = 0
+                return response
+
+            except Exception as e:
+                entry.fail_count += 1
+                backoff = retry_cfg.backoff_seconds * (2 ** (entry.fail_count - 1))
+
+                if entry.fail_count >= retry_cfg.max_attempts:
                     logger.warning(
-                        f"LLM error [{client.provider_name}] attempt {attempt}: {e}. "
-                        f"{'Retrying in ' + str(backoff) + 's' if attempt < self._config.retry.max_attempts else 'Max retries reached.'}"
+                        f"Model {entry.model.id} failed {entry.fail_count} time(s): {e} "
+                        f"— deregistering, switching to next model."
                     )
-                    if attempt < self._config.retry.max_attempts:
-                        time.sleep(backoff)
-
-        raise RuntimeError(
-            f"All LLM providers failed after retries. Last error: {last_error}"
-        )
+                    self._registry.pop()
+                    if len(self._registry) == 0:
+                        raise RuntimeError(
+                            f"All models exhausted. Last error on {entry.model.id}: {e}"
+                        )
+                    next_entry = self._registry.peek()
+                    logger.info(f"Now using model: {next_entry.model.id}")
+                else:
+                    logger.warning(
+                        f"Model {entry.model.id} failed ({entry.fail_count}/{retry_cfg.max_attempts}): {e} "
+                        f"— retrying in {backoff:.1f}s."
+                    )
+                    time.sleep(backoff)

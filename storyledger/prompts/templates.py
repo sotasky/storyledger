@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 """
 Runtime prompts for StoryLedger.
 

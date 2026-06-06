@@ -1,13 +1,12 @@
+from __future__ import annotations
+
 """
 Configuration loader for StoryLedger.
-Loads config.yaml and provides typed access to all settings.
 """
 
 import os
 import yaml
-from dataclasses import dataclass, field
 from typing import Optional
-from pathlib import Path
 
 
 def _load_yaml(path: str) -> dict:
@@ -18,18 +17,19 @@ def _load_yaml(path: str) -> dict:
 class Config:
     def __init__(self, path: str = "config.yaml"):
         raw = _load_yaml(path)
-        self._raw = raw
-        self.input = InputConfig(raw.get("input", {}))
+        self.input    = InputConfig(raw.get("input", {}))
         self.chunking = ChunkingConfig(raw.get("chunking", {}))
-        self.llm = LLMConfig(raw.get("llm", {}))
-        self.output = OutputConfig(raw.get("output", {}))
+        self.llm      = LLMConfig(raw.get("llm", {}))
+        self.output   = OutputConfig(raw.get("output", {}))
         self.progress = ProgressConfig(raw.get("progress", {}))
-        self.logging = LoggingConfig(raw.get("logging", {}))
+        self.logging  = LoggingConfig(raw.get("logging", {}))
 
+
+# ── Leaf configs ──────────────────────────────────────────────────────────────
 
 class InputConfig:
     def __init__(self, raw: dict):
-        self.file: str = raw.get("file", "novel.txt")
+        self.file: str     = raw.get("file", "novel.txt")
         self.encoding: str = raw.get("encoding", "utf-8")
 
 
@@ -42,66 +42,24 @@ class ChunkingConfig:
             r'CHAPTER\s+\d+',
         ])
         self.chunk_tokens: int = raw.get("chunk_tokens", 2000)
-        self.batch_size: int = raw.get("batch_size", 5)
+        self.batch_size: int   = raw.get("batch_size", 5)
 
 
 class RateLimitConfig:
     def __init__(self, raw: dict):
         self.enabled: bool = raw.get("enabled", True)
-        self.rpm: int = raw.get("rpm", 20)
+        self.rpm: int      = raw.get("rpm", 20)
 
 
 class RetryConfig:
     def __init__(self, raw: dict):
-        self.max_attempts: int = raw.get("max_attempts", 3)
-        self.backoff_seconds: float = raw.get("backoff_seconds", 5.0)
-
-
-class FallbackConfig:
-    def __init__(self, raw: dict):
-        self.enabled: bool = raw.get("enabled", False)
-        self.chain: list[dict] = raw.get("chain", [])
-
-
-class ProviderConfig:
-    def __init__(self, raw: dict):
-        self.model: str = raw.get("model", "")
-        self.max_tokens: int = raw.get("max_tokens", 4096)
-        self.api_key_env: Optional[str] = raw.get("api_key_env")
-        self._api_key: Optional[str] = raw.get("api_key")
-        self.base_url: Optional[str] = raw.get("base_url")
-
-    @property
-    def api_key(self) -> Optional[str]:
-        if self._api_key:
-            return self._api_key
-        if self.api_key_env:
-            return os.environ.get(self.api_key_env)
-        return None
-
-
-class LLMConfig:
-    def __init__(self, raw: dict):
-        self.provider: str = raw.get("provider", "claude")
-        self.rate_limit = RateLimitConfig(raw.get("rate_limit", {}))
-        self.retry = RetryConfig(raw.get("retry", {}))
-        self.fallback = FallbackConfig(raw.get("fallback", {}))
-        providers_raw = raw.get("providers", {})
-        self.providers: dict[str, ProviderConfig] = {
-            name: ProviderConfig(cfg)
-            for name, cfg in providers_raw.items()
-        }
-
-    def get_provider_config(self, name: Optional[str] = None) -> ProviderConfig:
-        name = name or self.provider
-        if name not in self.providers:
-            raise ValueError(f"Provider '{name}' not found in config.")
-        return self.providers[name]
+        self.max_attempts: int       = raw.get("max_attempts", 3)
+        self.backoff_seconds: float  = raw.get("backoff_seconds", 5.0)
 
 
 class OutputConfig:
     def __init__(self, raw: dict):
-        self.dir: str = raw.get("dir", "output")
+        self.dir: str           = raw.get("dir", "output")
         self.formats: list[str] = raw.get("formats", ["json", "markdown"])
 
 
@@ -113,3 +71,129 @@ class ProgressConfig:
 class LoggingConfig:
     def __init__(self, raw: dict):
         self.level: str = raw.get("level", "INFO")
+
+
+# ── Model Instance ────────────────────────────────────────────────────────────
+
+# Built-in default endpoints per provider name.
+# None means the client uses its own SDK default (no base_url needed).
+_BUILTIN_ENDPOINTS: dict[str, Optional[str]] = {
+    "claude":            None,
+    "openai":            None,
+    "deepseek":          "https://api.deepseek.com/v1",
+    "nvidia":            "https://integrate.api.nvidia.com/v1",
+    "gemini":            None,
+    "ollama":            "http://localhost:11434/v1",
+    "openai_compatible": None,   # must be set explicitly in config
+}
+
+
+class ModelInstance:
+    """
+    A single routable model, fully resolved with its provider context.
+
+    Fully-qualified id: <provider_name>/<model_id>
+    Examples:
+      claude/claude-sonnet-4-20250514
+      nvidia/meta/llama-3.1-70b-instruct     (model id itself contains '/')
+      deepseek/deepseek-chat
+    """
+
+    def __init__(
+        self,
+        provider_name: str,
+        model_id: str,
+        max_tokens: int,
+        api_key_env: Optional[str],
+        base_url: Optional[str],
+    ):
+        self.provider: str              = provider_name
+        self.model_name: str            = model_id          # as-is, passed to API
+        self.id: str                    = f"{provider_name}/{model_id}"
+        self.max_tokens: int            = max_tokens
+        self.api_key_env: Optional[str] = api_key_env
+        self.base_url: Optional[str]    = base_url
+
+    @property
+    def api_key(self) -> Optional[str]:
+        if self.api_key_env:
+            return os.environ.get(self.api_key_env)
+        return None
+    
+    @property
+    def model(self) -> str:
+        return self.model_name
+
+    def __repr__(self) -> str:
+        return f"ModelInstance(id={self.id})"
+
+
+# ── LLM Config ────────────────────────────────────────────────────────────────
+
+class LLMConfig:
+    """
+    Parses the llm section and expands providers → flat ordered ModelInstance list.
+
+    Resolution order for inherited fields (model > provider > built-in):
+      api_key_env  : model.api_key_env  OR  provider.api_key_env
+      base_url     : model.base_url     OR  provider.endpoint  OR  built-in default
+    """
+
+    def __init__(self, raw: dict):
+        self.rate_limit = RateLimitConfig(raw.get("rate_limit", {}))
+        self.retry      = RetryConfig(raw.get("retry", {}))
+        self.models: list[ModelInstance] = self._expand(raw.get("providers", {}))
+
+        if not self.models:
+            raise ValueError(
+                "No enabled models found. "
+                "Check that at least one provider and model has enabled: true in config.yaml."
+            )
+
+    def _expand(self, providers_raw: dict) -> list[ModelInstance]:
+        """
+        Walk providers in config order, expand each enabled model into a
+        ModelInstance. Provider-disabled or model-disabled entries are skipped.
+        """
+        instances: list[ModelInstance] = []
+
+        for provider_name, p_raw in providers_raw.items():
+            if p_raw is None:
+                continue
+
+            # Provider-level enable (default true)
+            if not p_raw.get("enabled", True):
+                continue
+
+            p_endpoint:    Optional[str] = p_raw.get("endpoint")
+            p_api_key_env: Optional[str] = p_raw.get("api_key_env")
+            builtin_url:   Optional[str] = _BUILTIN_ENDPOINTS.get(provider_name)
+
+            for m_raw in p_raw.get("models", []):
+                # Model-level enable (default true)
+                if not m_raw.get("enabled", True):
+                    continue
+
+                model_id   = m_raw.get("id", "").strip()
+                if not model_id:
+                    raise ValueError(
+                        f"Provider '{provider_name}' has a model entry missing 'id'."
+                    )
+
+                max_tokens = m_raw.get("max_tokens", 4096)
+
+                # api_key_env: model overrides provider
+                api_key_env = m_raw.get("api_key_env") or p_api_key_env
+
+                # base_url: model.base_url > provider.endpoint > built-in
+                base_url = m_raw.get("base_url") or p_endpoint or builtin_url
+
+                instances.append(ModelInstance(
+                    provider_name=provider_name,
+                    model_id=model_id,
+                    max_tokens=max_tokens,
+                    api_key_env=api_key_env,
+                    base_url=base_url,
+                ))
+
+        return instances

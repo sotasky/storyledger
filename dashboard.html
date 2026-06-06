@@ -1,0 +1,759 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>StoryLedger</title>
+<style>
+  @import url('https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+
+  :root {
+    --bg:       #0e0f11;
+    --surface:  #16181c;
+    --border:   #242629;
+    --accent:   #c8a96e;
+    --accent2:  #6e9fc8;
+    --success:  #5a9e72;
+    --muted:    #52555c;
+    --text:     #d4cfc8;
+    --text-dim: #7a7570;
+    --chunk:    #7c6fad;
+    --batch:    #c8a96e;
+    --state:    #c87070;
+    --radius:   6px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 13px;
+    line-height: 1.6;
+    min-height: 100vh;
+  }
+
+  /* ── Layout ── */
+  .layout { display: flex; height: 100vh; overflow: hidden; }
+
+  .sidebar {
+    width: 200px;
+    min-width: 200px;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    padding: 24px 0;
+  }
+
+  .logo {
+    padding: 0 20px 24px;
+    border-bottom: 1px solid var(--border);
+    font-family: 'Noto Serif SC', serif;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--accent);
+    letter-spacing: 0.05em;
+  }
+  .logo span { display: block; font-size: 10px; color: var(--muted); font-family: 'JetBrains Mono'; margin-top: 3px; letter-spacing: 0.12em; }
+
+  nav { flex: 1; padding: 16px 0; }
+  .nav-item {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 20px;
+    cursor: pointer;
+    color: var(--text-dim);
+    transition: color 0.15s, background 0.15s;
+    border-left: 2px solid transparent;
+    font-size: 12px;
+    letter-spacing: 0.04em;
+  }
+  .nav-item:hover { color: var(--text); background: rgba(255,255,255,0.03); }
+  .nav-item.active { color: var(--accent); border-left-color: var(--accent); background: rgba(200,169,110,0.06); }
+  .nav-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+
+  .refresh-btn {
+    margin: 16px;
+    padding: 8px;
+    background: rgba(200,169,110,0.08);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--accent);
+    cursor: pointer;
+    font-family: inherit;
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    transition: background 0.15s;
+  }
+  .refresh-btn:hover { background: rgba(200,169,110,0.15); }
+
+  .main { flex: 1; overflow-y: auto; padding: 32px; }
+
+  .page { display: none; }
+  .page.active { display: block; }
+
+  /* ── Common ── */
+  .section-title {
+    font-family: 'Noto Serif SC', serif;
+    font-size: 18px;
+    font-weight: 600;
+    color: var(--accent);
+    margin-bottom: 24px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 20px;
+    margin-bottom: 16px;
+  }
+
+  .card-title {
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+    margin-bottom: 12px;
+    text-transform: uppercase;
+  }
+
+  /* ── Progress page ── */
+  .stats-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 24px; }
+
+  .stat-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    position: relative;
+    overflow: hidden;
+  }
+  .stat-card::before {
+    content: '';
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+  }
+  .stat-card.chunk::before { background: var(--chunk); }
+  .stat-card.batch::before { background: var(--batch); }
+  .stat-card.state::before { background: var(--state); }
+
+  .stat-label { font-size: 10px; letter-spacing: 0.1em; color: var(--muted); text-transform: uppercase; margin-bottom: 8px; }
+  .stat-value { font-size: 28px; font-weight: 500; color: var(--text); line-height: 1; margin-bottom: 6px; }
+  .stat-sub { font-size: 11px; color: var(--text-dim); }
+
+  .progress-bar-wrap { margin-bottom: 24px; }
+  .progress-label { display: flex; justify-content: space-between; margin-bottom: 6px; font-size: 11px; color: var(--text-dim); }
+  .progress-track { height: 5px; background: var(--border); border-radius: 3px; overflow: hidden; }
+  .progress-fill { height: 100%; border-radius: 3px; transition: width 0.4s ease; }
+  .progress-fill.chunk { background: var(--chunk); }
+  .progress-fill.batch { background: var(--batch); }
+  .progress-fill.state { background: var(--state); }
+
+  /* chunk grid */
+  .chunk-grid { display: flex; flex-wrap: wrap; gap: 4px; }
+  .chunk-cell {
+    width: 18px; height: 18px; border-radius: 2px;
+    background: var(--border);
+    transition: background 0.2s;
+    cursor: pointer;
+    position: relative;
+  }
+  .chunk-cell.done-chunk { background: rgba(124,111,173,0.4); }
+  .chunk-cell.done-batch { background: rgba(200,169,110,0.4); }
+  .chunk-cell.done-state { background: rgba(90,158,114,0.5); }
+  .chunk-cell:hover::after {
+    content: attr(data-tip);
+    position: absolute;
+    bottom: 22px; left: 50%;
+    transform: translateX(-50%);
+    background: #1e2024;
+    border: 1px solid var(--border);
+    padding: 3px 7px;
+    border-radius: 4px;
+    white-space: nowrap;
+    font-size: 10px;
+    color: var(--text);
+    z-index: 10;
+    pointer-events: none;
+  }
+
+  .legend { display: flex; gap: 20px; margin-bottom: 12px; }
+  .legend-item { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-dim); }
+  .legend-dot { width: 12px; height: 12px; border-radius: 2px; }
+
+  /* ── Story State page ── */
+  .story-section { margin-bottom: 24px; }
+  .story-section-title {
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent2);
+    margin-bottom: 12px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border);
+  }
+
+  .plot-text {
+    color: var(--text);
+    font-family: 'Noto Serif SC', serif;
+    font-size: 14px;
+    line-height: 1.9;
+    padding: 16px;
+    background: rgba(255,255,255,0.02);
+    border-radius: var(--radius);
+    border-left: 2px solid var(--accent);
+  }
+
+  .timeline-item {
+    display: flex; gap: 14px;
+    padding: 10px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .timeline-item:last-child { border-bottom: none; }
+  .timeline-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent2); margin-top: 6px; flex-shrink: 0; }
+  .timeline-content { flex: 1; }
+  .timeline-event { color: var(--text); margin-bottom: 3px; }
+  .timeline-meta { font-size: 11px; color: var(--text-dim); }
+
+  .char-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+  .char-card {
+    background: rgba(255,255,255,0.02);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+  }
+  .char-name { color: var(--accent); margin-bottom: 6px; font-size: 13px; }
+  .char-row { display: flex; gap: 6px; margin-bottom: 3px; font-size: 11px; }
+  .char-key { color: var(--muted); min-width: 50px; flex-shrink: 0; }
+  .char-val { color: var(--text-dim); }
+
+  .tag-list { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tag {
+    padding: 3px 10px;
+    border-radius: 12px;
+    font-size: 11px;
+    background: rgba(255,255,255,0.04);
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+  }
+  .tag.open { border-color: rgba(200,169,110,0.4); color: var(--accent); }
+  .tag.resolved { border-color: rgba(90,158,114,0.4); color: var(--success); }
+
+  /* ── List pages (chunks / batches) ── */
+  .list-toolbar { display: flex; gap: 10px; margin-bottom: 16px; }
+  .search-input {
+    flex: 1;
+    padding: 8px 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 12px;
+    outline: none;
+  }
+  .search-input:focus { border-color: var(--accent); }
+  .search-input::placeholder { color: var(--muted); }
+
+  .list-item {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    margin-bottom: 8px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+    display: flex; gap: 16px; align-items: flex-start;
+  }
+  .list-item:hover { border-color: var(--accent); background: rgba(200,169,110,0.04); }
+  .list-item-idx {
+    font-size: 11px; color: var(--muted);
+    min-width: 48px; padding-top: 2px;
+  }
+  .list-item-body { flex: 1; min-width: 0; }
+  .list-item-title { color: var(--text); margin-bottom: 4px; white-space: normal; line-height: 1.6; }
+  .list-item-meta { font-size: 11px; color: var(--text-dim); }
+  .list-item-badges { display: flex; gap: 6px; flex-wrap: wrap; }
+  .badge {
+    padding: 1px 8px; border-radius: 10px; font-size: 10px;
+    background: rgba(255,255,255,0.05); color: var(--text-dim);
+    border: 1px solid var(--border);
+  }
+
+  /* ── Detail panel ── */
+  .detail-overlay {
+    display: none;
+    position: fixed; inset: 0;
+    background: rgba(0,0,0,0.6);
+    z-index: 100;
+    justify-content: flex-end;
+  }
+  .detail-overlay.open { display: flex; }
+  .detail-panel {
+    width: min(720px, 90vw);
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    overflow-y: auto;
+    padding: 32px 36px;
+    animation: slideIn 0.2s ease;
+  }
+  @keyframes slideIn { from { transform: translateX(40px); opacity: 0; } to { transform: none; opacity: 1; } }
+  .detail-close {
+    float: right; background: none; border: none;
+    color: var(--muted); cursor: pointer; font-size: 18px; padding: 0 4px;
+  }
+  .detail-close:hover { color: var(--text); }
+  .detail-title { font-family: 'Noto Serif SC', serif; font-size: 16px; color: var(--accent); margin-bottom: 20px; }
+
+  .json-block {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px;
+    font-size: 11px;
+    line-height: 1.7;
+    color: var(--text-dim);
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+
+  .field-block { margin-bottom: 18px; }
+  .field-label { font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+  .field-value { color: var(--text); font-size: 12px; line-height: 1.7; }
+
+  .empty { color: var(--muted); font-size: 12px; padding: 40px 0; text-align: center; }
+
+  /* scrollbar */
+  ::-webkit-scrollbar { width: 5px; height: 5px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--muted); }
+</style>
+</head>
+<body>
+
+<div class="layout">
+  <!-- Sidebar -->
+  <div class="sidebar">
+    <div class="logo">StoryLedger<span>DASHBOARD</span></div>
+    <nav>
+      <div class="nav-item active" data-page="progress" onclick="nav(this)">
+        <div class="nav-dot" style="background:var(--success)"></div>进度概览
+      </div>
+      <div class="nav-item" data-page="story" onclick="nav(this)">
+        <div class="nav-dot" style="background:var(--accent)"></div>故事状态
+      </div>
+      <div class="nav-item" data-page="batches" onclick="nav(this)">
+        <div class="nav-dot" style="background:var(--batch)"></div>批次列表
+      </div>
+      <div class="nav-item" data-page="chunks" onclick="nav(this)">
+        <div class="nav-dot" style="background:var(--chunk)"></div>分块列表
+      </div>
+    </nav>
+    <button class="refresh-btn" onclick="refreshAll()">↻ 刷新数据</button>
+  </div>
+
+  <!-- Main -->
+  <div class="main">
+
+    <!-- Progress page -->
+    <div class="page active" id="page-progress">
+      <div class="section-title">进度概览</div>
+
+      <div class="stats-grid">
+        <div class="stat-card chunk">
+          <div class="stat-label">Chunk Summaries</div>
+          <div class="stat-value" id="s-chunks">—</div>
+          <div class="stat-sub" id="s-chunks-sub">— / — 完成</div>
+        </div>
+        <div class="stat-card batch">
+          <div class="stat-label">Batch Summaries</div>
+          <div class="stat-value" id="s-batches">—</div>
+          <div class="stat-sub" id="s-batches-sub">— 完成</div>
+        </div>
+        <div class="stat-card state">
+          <div class="stat-label">Story State Updates</div>
+          <div class="stat-value" id="s-states">—</div>
+          <div class="stat-sub" id="s-states-sub">— 完成</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">整体进度</div>
+        <div class="progress-bar-wrap">
+          <div class="progress-label"><span>Chunks</span><span id="pct-chunks">0%</span></div>
+          <div class="progress-track"><div class="progress-fill chunk" id="bar-chunks" style="width:0%"></div></div>
+        </div>
+        <div class="progress-bar-wrap">
+          <div class="progress-label"><span>Batches summarized</span><span id="pct-batches">0%</span></div>
+          <div class="progress-track"><div class="progress-fill batch" id="bar-batches" style="width:0%"></div></div>
+        </div>
+        <div class="progress-bar-wrap" style="margin-bottom:0">
+          <div class="progress-label"><span>Story state updated</span><span id="pct-states">0%</span></div>
+          <div class="progress-track"><div class="progress-fill state" id="bar-states" style="width:0%"></div></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Chunk 处理状态</div>
+        <div class="legend">
+          <div class="legend-item"><div class="legend-dot" style="background:rgba(90,158,114,0.5)"></div>story state done</div>
+          <div class="legend-item"><div class="legend-dot" style="background:rgba(200,169,110,0.4)"></div>batch summary done</div>
+          <div class="legend-item"><div class="legend-dot" style="background:rgba(124,111,173,0.4)"></div>chunk summary done</div>
+          <div class="legend-item"><div class="legend-dot" style="background:var(--border)"></div>pending</div>
+        </div>
+        <div class="chunk-grid" id="chunk-grid"></div>
+      </div>
+    </div>
+
+    <!-- Story State page -->
+    <div class="page" id="page-story">
+      <div class="section-title">故事状态</div>
+      <div id="story-content"><div class="empty">加载中…</div></div>
+    </div>
+
+    <!-- Batches page -->
+    <div class="page" id="page-batches">
+      <div class="section-title">批次列表</div>
+      <div class="list-toolbar">
+        <input class="search-input" placeholder="搜索批次内容…" oninput="filterList('batch-list', this.value)">
+      </div>
+      <div id="batch-list"><div class="empty">加载中…</div></div>
+    </div>
+
+    <!-- Chunks page -->
+    <div class="page" id="page-chunks">
+      <div class="section-title">分块列表</div>
+      <div class="list-toolbar">
+        <input class="search-input" placeholder="搜索章节或内容…" oninput="filterList('chunk-list', this.value)">
+      </div>
+      <div id="chunk-list"><div class="empty">加载中…</div></div>
+    </div>
+
+  </div><!-- /main -->
+</div><!-- /layout -->
+
+<!-- Detail overlay -->
+<div class="detail-overlay" id="detail-overlay" onclick="closeDetail(event)">
+  <div class="detail-panel" id="detail-panel">
+    <button class="detail-close" onclick="closeDetailDirect()">✕</button>
+    <div class="detail-title" id="detail-title"></div>
+    <div id="detail-body"></div>
+  </div>
+</div>
+
+<script>
+// ── State ────────────────────────────────────────────────────────────────────
+let progressData = null;
+let chunksData = [];
+let batchesData = [];
+
+// ── Navigation ───────────────────────────────────────────────────────────────
+function nav(el) {
+  document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
+  document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+  el.classList.add('active');
+  document.getElementById('page-' + el.dataset.page).classList.add('active');
+  if (el.dataset.page === 'story' && !document.getElementById('story-content').dataset.loaded) loadStory();
+  if (el.dataset.page === 'batches' && batchesData.length === 0) loadBatches();
+  if (el.dataset.page === 'chunks' && chunksData.length === 0) loadChunks();
+}
+
+// ── Refresh ───────────────────────────────────────────────────────────────────
+function refreshAll() {
+  loadProgress();
+  const active = document.querySelector('.nav-item.active')?.dataset.page;
+  if (active === 'story') { document.getElementById('story-content').dataset.loaded=''; loadStory(); }
+  if (active === 'batches') { batchesData=[]; loadBatches(); }
+  if (active === 'chunks')  { chunksData=[];  loadChunks(); }
+}
+
+// ── Progress ──────────────────────────────────────────────────────────────────
+async function loadProgress() {
+  try {
+    const d = await fetch('/api/progress').then(r => r.json());
+    progressData = d;
+    if (d.error) { return; }
+
+    const total = d.total_chunks || 1;
+    const doneChunks = d.done_chunks;
+    const doneBatches = d.done_batch_summaries;
+    const doneStates = d.done_state_updates;
+    const totalBatches = Math.ceil(total / 5); // approximate
+
+    setText('s-chunks', doneChunks);
+    setText('s-chunks-sub', `${doneChunks} / ${total} 完成`);
+    setText('s-batches', doneBatches);
+    setText('s-batches-sub', `${doneBatches} 完成`);
+    setText('s-states', doneStates);
+    setText('s-states-sub', `${doneStates} 完成`);
+
+    setBar('chunks', doneChunks, total);
+    setBar('batches', doneBatches, totalBatches);
+    setBar('states', doneStates, totalBatches);
+
+    renderChunkGrid(d);
+  } catch(e) { console.error(e); }
+}
+
+function setBar(id, val, total) {
+  const pct = total > 0 ? Math.round(val / total * 100) : 0;
+  document.getElementById('bar-' + id).style.width = pct + '%';
+  document.getElementById('pct-' + id).textContent = pct + '%';
+}
+
+function renderChunkGrid(d) {
+  const grid = document.getElementById('chunk-grid');
+  const total = d.total_chunks;
+  if (!total) { grid.innerHTML = '<span style="color:var(--muted);font-size:11px">暂无数据</span>'; return; }
+
+  const doneChunks  = new Set(d.processed_chunks);
+  const doneBatchS  = new Set(d.processed_batch_summaries);
+  const doneStates  = new Set(d.processed_state_updates);
+
+  // map chunk → batch
+  const batchSize = 5;
+  grid.innerHTML = '';
+  for (let i = 0; i < total; i++) {
+    const batchIdx = Math.floor(i / batchSize);
+    const cell = document.createElement('div');
+    cell.className = 'chunk-cell';
+    if (doneStates.has(batchIdx))      cell.classList.add('done-state');
+    else if (doneBatchS.has(batchIdx)) cell.classList.add('done-batch');
+    else if (doneChunks.has(i))        cell.classList.add('done-chunk');
+    cell.setAttribute('data-tip', `chunk ${i} · batch ${batchIdx}`);
+    cell.onclick = () => openChunkDetail(i);
+    grid.appendChild(cell);
+  }
+}
+
+// ── Story State ───────────────────────────────────────────────────────────────
+async function loadStory() {
+  const el = document.getElementById('story-content');
+  el.dataset.loaded = '1';
+  try {
+    const s = await fetch('/api/story_state').then(r => r.json());
+    if (s.error) { el.innerHTML = `<div class="empty">${s.error}</div>`; return; }
+    el.innerHTML = renderStoryState(s);
+  } catch(e) { el.innerHTML = `<div class="empty">加载失败</div>`; }
+}
+
+function renderStoryState(s) {
+  let html = '';
+
+  // main plot
+  html += section('主线剧情',
+    `<div class="plot-text">${esc(s.main_plot || '（暂无）')}</div>`);
+
+  // timeline
+  const tl = s.timeline || [];
+  html += section('关键事件时间线', tl.length === 0 ? '<div class="empty" style="padding:16px 0">暂无</div>' :
+    tl.map(e => `<div class="timeline-item">
+      <div class="timeline-dot"></div>
+      <div class="timeline-content">
+        <div class="timeline-event">${esc(e.event||'')}</div>
+        <div class="timeline-meta">${esc((e.characters||[]).join('、'))}${e.significance?' · '+esc(e.significance):''}</div>
+      </div></div>`).join(''));
+
+  // characters
+  const chars = s.characters || {};
+  const charNames = Object.keys(chars);
+  html += section('人物状态', charNames.length === 0 ? '<div class="empty" style="padding:16px 0">暂无</div>' :
+    `<div class="char-grid">${charNames.map(n => {
+      const c = chars[n];
+      return `<div class="char-card">
+        <div class="char-name">${esc(n)}</div>
+        ${c.status ? `<div class="char-row"><span class="char-key">状态</span><span class="char-val">${esc(c.status)}</span></div>` : ''}
+        ${c.goals  ? `<div class="char-row"><span class="char-key">目标</span><span class="char-val">${esc(c.goals)}</span></div>` : ''}
+        ${(c.abilities||[]).length ? `<div class="char-row"><span class="char-key">能力</span><span class="char-val">${esc(c.abilities.join('、'))}</span></div>` : ''}
+      </div>`;
+    }).join('')}</div>`);
+
+  // factions
+  const factions = s.factions || {};
+  const factionNames = Object.keys(factions);
+  html += section('势力关系', factionNames.length === 0 ? '<div class="empty" style="padding:16px 0">暂无</div>' :
+    factionNames.map(n => {
+      const f = factions[n];
+      return `<div class="char-card">
+        <div class="char-name">${esc(n)}</div>
+        ${f.status ? `<div class="char-row"><span class="char-key">状态</span><span class="char-val">${esc(f.status)}</span></div>` : ''}
+        ${f.goals  ? `<div class="char-row"><span class="char-key">目标</span><span class="char-val">${esc(f.goals)}</span></div>` : ''}
+        ${(f.members||[]).length ? `<div class="char-row"><span class="char-key">成员</span><span class="char-val">${esc(f.members.join('、'))}</span></div>` : ''}
+      </div>`;
+    }).join(''));
+
+  // worldbuilding
+  const wb = s.worldbuilding || {};
+  const wbItems = [...(wb.rules||[]), ...(wb.locations||[]), ...(wb.items||[]), ...(wb.other||[])];
+  html += section('世界观设定', wbItems.length === 0 ? '<div class="empty" style="padding:16px 0">暂无</div>' :
+    `<div class="tag-list">${wbItems.map(i=>`<span class="tag">${esc(i)}</span>`).join('')}</div>`);
+
+  // foreshadowing
+  const fs = s.foreshadowing || {};
+  const openFs = fs.open || [];
+  const resolvedFs = fs.resolved || [];
+  html += section('伏笔与回收',
+    (openFs.length === 0 && resolvedFs.length === 0) ? '<div class="empty" style="padding:16px 0">暂无</div>' :
+    `${openFs.length ? `<div style="margin-bottom:10px"><div class="field-label" style="margin-bottom:6px">未回收</div><div class="tag-list">${openFs.map(i=>`<span class="tag open">${esc(i)}</span>`).join('')}</div></div>` : ''}
+     ${resolvedFs.length ? `<div><div class="field-label" style="margin-bottom:6px">已回收</div><div class="tag-list">${resolvedFs.map(i=>`<span class="tag resolved">${esc(i)}</span>`).join('')}</div></div>` : ''}`);
+
+  // filler
+  const filler = s.filler_log || [];
+  html += section('水文压缩记录', filler.length === 0 ? '<div class="empty" style="padding:16px 0">暂无</div>' :
+    filler.map((f,i) => `<div class="timeline-item"><div class="timeline-dot" style="background:var(--muted)"></div><div class="timeline-content"><div class="field-value">${esc(f)}</div></div></div>`).join(''));
+
+  return html;
+}
+
+function section(title, content) {
+  return `<div class="story-section card">
+    <div class="story-section-title">${title}</div>
+    ${content}
+  </div>`;
+}
+
+// ── Batches ───────────────────────────────────────────────────────────────────
+async function loadBatches() {
+  try {
+    batchesData = await fetch('/api/batches').then(r => r.json());
+    renderBatchList(batchesData);
+  } catch(e) {}
+}
+
+function renderBatchList(data) {
+  const el = document.getElementById('batch-list');
+  if (!data.length) { el.innerHTML = '<div class="empty">暂无批次数据</div>'; return; }
+  el.innerHTML = data.map(b => `
+    <div class="list-item" onclick="openBatchDetail(${b.index})">
+      <div class="list-item-idx">batch ${b.index}</div>
+      <div class="list-item-body">
+        <div class="list-item-title">${esc(b.plot_summary_preview || '（无摘要）')}</div>
+        <div class="list-item-meta" style="margin-top:6px">
+          <div class="list-item-badges">
+            <span class="badge">事件 ${b.event_count}</span>
+            <span class="badge">人物 ${b.char_count}</span>
+          </div>
+        </div>
+      </div>
+    </div>`).join('');
+}
+
+async function openBatchDetail(idx) {
+  const d = await fetch(`/api/batch?idx=${idx}`).then(r => r.json());
+  if (d.error) return;
+  document.getElementById('detail-title').textContent = `Batch ${idx} 详情`;
+  document.getElementById('detail-body').innerHTML = renderBatchDetail(d);
+  document.getElementById('detail-overlay').classList.add('open');
+}
+
+function renderBatchDetail(d) {
+  let html = '';
+  if (d.plot_summary) html += field('剧情摘要', `<div class="plot-text" style="font-size:13px">${esc(d.plot_summary)}</div>`);
+  const events = d.key_events || [];
+  if (events.length) html += field('关键事件', events.map(e =>
+    `<div class="timeline-item"><div class="timeline-dot"></div><div class="timeline-content">
+      <div class="timeline-event">${esc(e.event||'')}</div>
+      <div class="timeline-meta">${esc((e.characters||[]).join('、'))}</div>
+    </div></div>`).join(''));
+  const chars = d.character_updates || [];
+  if (chars.length) html += field('人物更新', `<div class="char-grid">${chars.map(c =>
+    `<div class="char-card"><div class="char-name">${esc(c.name||'')}</div>
+      <div class="char-row"><span class="char-key">状态</span><span class="char-val">${esc(c.status||'')}</span></div>
+      ${c.development?`<div class="char-row"><span class="char-key">发展</span><span class="char-val">${esc(c.development)}</span></div>`:''}
+    </div>`).join('')}</div>`);
+  html += field('原始 JSON', `<div class="json-block">${esc(JSON.stringify(d, null, 2))}</div>`);
+  return html;
+}
+
+// ── Chunks ────────────────────────────────────────────────────────────────────
+async function loadChunks() {
+  try {
+    chunksData = await fetch('/api/chunks').then(r => r.json());
+    renderChunkList(chunksData);
+  } catch(e) {}
+}
+
+function renderChunkList(data) {
+  const el = document.getElementById('chunk-list');
+  if (!data.length) { el.innerHTML = '<div class="empty">暂无分块数据</div>'; return; }
+  el.innerHTML = data.map(c => `
+    <div class="list-item" onclick="openChunkDetail(${c.index})">
+      <div class="list-item-idx">chunk ${c.index}</div>
+      <div class="list-item-body">
+        <div class="list-item-title">${esc(c.chapter || '（无章节信息）')}</div>
+        <div class="list-item-meta" style="margin-top:6px">
+          <div class="list-item-badges">
+            <span class="badge">剧情点 ${c.plot_count}</span>
+            <span class="badge">事件 ${c.event_count}</span>
+            <span class="badge">人物 ${c.char_count}</span>
+          </div>
+        </div>
+      </div>
+    </div>`).join('');
+}
+
+async function openChunkDetail(idx) {
+  const d = await fetch(`/api/chunk?idx=${idx}`).then(r => r.json());
+  if (d.error) return;
+  document.getElementById('detail-title').textContent = `Chunk ${idx} · ${d.chapter_hint || ''}`;
+  document.getElementById('detail-body').innerHTML = renderChunkDetail(d);
+  document.getElementById('detail-overlay').classList.add('open');
+}
+
+function renderChunkDetail(d) {
+  let html = '';
+  const plots = d.plot_points || [];
+  if (plots.length) html += field('剧情点', plots.map(p => `<div class="timeline-item"><div class="timeline-dot"></div><div class="timeline-content"><div class="timeline-event">${esc(p)}</div></div></div>`).join(''));
+  const events = d.events || [];
+  if (events.length) html += field('事件', events.map(e =>
+    `<div class="timeline-item"><div class="timeline-dot"></div><div class="timeline-content">
+      <div class="timeline-event">${esc(e.event||'')}</div>
+      <div class="timeline-meta">${esc((e.characters||[]).join('、'))}${e.significance?' · '+esc(e.significance):''}</div>
+    </div></div>`).join(''));
+  const chars = d.characters || [];
+  if (chars.length) html += field('人物', `<div class="char-grid">${chars.map(c =>
+    `<div class="char-card"><div class="char-name">${esc(c.name||'')}</div>
+      <div class="char-row"><span class="char-key">状态</span><span class="char-val">${esc(c.status||'')}</span></div>
+    </div>`).join('')}</div>`);
+  const wb = d.worldbuilding || [];
+  if (wb.length) html += field('世界观设定', `<div class="tag-list">${wb.map(w=>`<span class="tag">${esc(w)}</span>`).join('')}</div>`);
+  const fs = d.foreshadowing || [];
+  if (fs.length) html += field('伏笔', fs.map(f=>
+    `<div class="timeline-item"><div class="timeline-dot" style="background:${f.type==='回收'?'var(--success)':'var(--accent)'}"></div>
+    <div class="timeline-content"><div class="timeline-event">${esc(f.type)} · ${esc(f.content||'')}</div></div></div>`).join(''));
+  if (d.filler_content) html += field('水文内容', `<div class="field-value" style="color:var(--text-dim)">${esc(d.filler_content)}</div>`);
+  html += field('原始 JSON', `<div class="json-block">${esc(JSON.stringify(d, null, 2))}</div>`);
+  return html;
+}
+
+// ── Detail helpers ────────────────────────────────────────────────────────────
+function closeDetail(e) { if (e.target === document.getElementById('detail-overlay')) closeDetailDirect(); }
+function closeDetailDirect() { document.getElementById('detail-overlay').classList.remove('open'); }
+function field(label, content) {
+  return `<div class="field-block"><div class="field-label">${label}</div>${content}</div>`;
+}
+
+// ── Filter ────────────────────────────────────────────────────────────────────
+function filterList(listId, query) {
+  const q = query.toLowerCase();
+  document.getElementById(listId).querySelectorAll('.list-item').forEach(el => {
+    el.style.display = el.textContent.toLowerCase().includes(q) ? '' : 'none';
+  });
+}
+
+// ── Utils ─────────────────────────────────────────────────────────────────────
+function setText(id, val) { const el = document.getElementById(id); if (el) el.textContent = val; }
+function esc(s) {
+  return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+// ── Init ──────────────────────────────────────────────────────────────────────
+loadProgress();
+</script>
+</body>
+</html>
