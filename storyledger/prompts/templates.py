@@ -268,20 +268,20 @@ def batch_summary_prompt(chunk_summaries: list[dict], batch_index: int) -> tuple
     return SYSTEM_BASE, user_prompt
 
 
-def story_state_delta_prompt(current_state: dict, batch_summary: dict) -> tuple[str, str]:
-    """Prompt for producing a state delta instead of rewriting full Story State."""
-    state_text = json.dumps(current_state, ensure_ascii=False, indent=2)
+def story_state_delta_prompt(state_context: dict, batch_summary: dict) -> tuple[str, str]:
+    """Prompt for producing a state delta from bounded Story State context."""
+    context_text = json.dumps(state_context, ensure_ascii=False, indent=2)
     batch_text = json.dumps(batch_summary, ensure_ascii=False, indent=2)
     batch_index = batch_summary.get("batch_index", 0) if isinstance(batch_summary, dict) else 0
 
     user_prompt = f"""请根据 v{SCHEMA_VERSION} batch summary 生成 v{SCHEMA_VERSION} Story State delta。
 
 重要：不要输出完整 Story State。只输出需要 append/upsert/resolve 的增量操作。
-当前 state 仅用于去重、判断伏笔是否已存在、选择 canonical_name。
+state_context 是从完整 Story State 裁剪出来的有界上下文，仅用于去重、判断伏笔是否已存在、选择 canonical_name。
 
-<current_story_state>
-{state_text}
-</current_story_state>
+<state_context>
+{context_text}
+</state_context>
 
 <batch_summary>
 {batch_text}

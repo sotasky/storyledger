@@ -73,7 +73,6 @@ def run(config: Config):
     )
     if not config.story_state.enabled:
         logger.info("Story State delta updates disabled by config.")
-    blocked_state_delta_at = None
 
     for batch_idx in range(total_batches):
         start = batch_idx * batch_size
@@ -105,14 +104,17 @@ def run(config: Config):
         if state.has_parse_error(batch_summary):
             logger.error(
                 f"Batch {batch_idx + 1}/{total_batches} has invalid JSON output; "
-                "saved error record, left it unmarked, continuing."
+                "saved error record and left it unmarked."
             )
             if graceful_stop_requested():
                 logger.info(
                     "Graceful stop: current batch error record was saved. Exiting."
                 )
                 return
-            continue
+            raise RuntimeError(
+                f"Batch summary {batch_idx} is invalid. Fix or regenerate it "
+                "before continuing Story State updates."
+            )
         state.mark_batch_summary_done(batch_idx)
         if graceful_stop_requested():
             logger.info(
@@ -122,16 +124,15 @@ def run(config: Config):
             return
 
         # 4c. Update global Story State with deterministic delta merge if enabled.
-        if config.story_state.enabled and not state.is_state_update_done(batch_idx):
-            if blocked_state_delta_at is not None:
-                logger.error(
-                    "Story State delta %s skipped: delta %s failed earlier. "
-                    "Chunk and batch summaries can continue, but Story State "
-                    "delta updates must be rerun from the failed delta.",
-                    batch_idx,
-                    blocked_state_delta_at,
+        if config.story_state.enabled:
+            missing_prior_state_delta = state.first_missing_state_update_before(batch_idx)
+            if missing_prior_state_delta is not None:
+                raise RuntimeError(
+                    "Story State delta chain is incomplete: "
+                    f"missing delta {missing_prior_state_delta} before batch "
+                    f"{batch_idx}. Rerun from the failed delta before continuing."
                 )
-            else:
+            if not state.is_state_update_done(batch_idx):
                 summarizer.update_story_state(batch_summary, batch_index=batch_idx)
                 if graceful_stop_requested():
                     logger.info(
@@ -139,12 +140,9 @@ def run(config: Config):
                     )
                     return
                 if not state.is_state_update_done(batch_idx):
-                    blocked_state_delta_at = batch_idx
-                    logger.error(
-                        "Story State delta %s failed and was not marked done. "
-                        "Later Story State delta LLM requests will be skipped in "
-                        "this run; rerun after adjusting the failure.",
-                        batch_idx,
+                    raise RuntimeError(
+                        f"Story State delta {batch_idx} failed and was not applied. "
+                        "Rerun after fixing the saved delta error before continuing."
                     )
 
         logger.info(f"Batch {batch_idx + 1}/{total_batches} complete.")

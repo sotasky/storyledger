@@ -57,24 +57,6 @@ def _parse_json_response(raw: str, context: str = "") -> dict:
         raise JSONParseError(str(e), text)
 
 
-def _json_repair_prompt(raw_text: str, error: str, context: str) -> tuple[str, str]:
-    system = (
-        "你是 JSON 修复器。只修复语法，使输入变成合法 JSON。"
-        "不要补充事实，不要改写字段含义，不要输出 JSON 以外的内容。"
-    )
-    prompt = f"""下面是一次小说摘要任务返回的非法 JSON。
-上下文：{context}
-解析错误：{error}
-
-请只修复 JSON 语法并输出完整合法 JSON。
-
-<broken_json>
-{raw_text}
-</broken_json>
-"""
-    return system, prompt
-
-
 class Summarizer:
     """
     Orchestrates the summarization pipeline.
@@ -84,77 +66,72 @@ class Summarizer:
         self._router = router
         self._state = state_manager
 
-    @staticmethod
-    def _parse_error_summary(
-        context: str,
-        error: str,
-        raw_text: str,
-        repair_raw_text: str = "",
-        fallback: Optional[dict] = None,
-    ) -> dict:
-        summary = dict(fallback or {})
-        summary.update({
-            "_parse_error": True,
-            "_parse_context": context,
-            "_parse_error_message": error,
-            "_raw_response": raw_text,
-        })
-        if repair_raw_text:
-            summary["_repair_raw_response"] = repair_raw_text
-        return summary
+    def _json_parse_max_attempts(self) -> int:
+        retry_cfg = getattr(getattr(self._router, "_config", None), "retry", None)
+        attempts = getattr(retry_cfg, "json_parse_max_attempts", 1)
+        return max(1, int(attempts or 1))
 
-    def _parse_or_repair(
+    def _complete_and_parse_json(
         self,
-        raw: str,
+        prompt: str,
+        system: Optional[str],
         context: str,
-        fallback: Optional[dict] = None,
+        task: str,
     ) -> dict:
-        try:
-            return _parse_json_response(raw, context=context)
-        except JSONParseError as e:
-            if graceful_stop_requested():
-                logger.error(
-                    f"JSON parse failed for {context} after graceful stop was "
-                    "requested; saving parse-error record without starting repair."
-                )
-                return self._parse_error_summary(
-                    context=context,
-                    error=str(e),
-                    raw_text=e.raw_text,
-                    fallback=fallback,
-                )
-            logger.warning(f"Attempting JSON repair for {context}.")
-            system, prompt = _json_repair_prompt(e.raw_text, str(e), context)
+        max_attempts = self._json_parse_max_attempts()
+        last_error: Optional[JSONParseError] = None
+        last_raw = ""
+
+        for attempt in range(1, max_attempts + 1):
+            response = self._router.complete(
+                prompt,
+                system=system,
+                context=context,
+                task=task,
+            )
             try:
-                response = self._router.complete(
-                    prompt,
-                    system=system,
-                    context=f"{context}:repair",
-                )
-                return _parse_json_response(response.content, context=f"{context}:repair")
-            except JSONParseError as repair_error:
-                logger.error(
-                    f"JSON repair failed for {context}; saving parse-error record "
-                    "and continuing."
-                )
-                return self._parse_error_summary(
-                    context=context,
-                    error=str(repair_error),
-                    raw_text=e.raw_text,
-                    repair_raw_text=repair_error.raw_text,
-                    fallback=fallback,
-                )
-            except Exception as repair_call_error:
-                logger.error(
-                    f"JSON repair request failed for {context}; saving parse-error "
-                    "record and continuing: {repair_call_error}"
-                )
-                return self._parse_error_summary(
-                    context=context,
-                    error=str(repair_call_error),
-                    raw_text=e.raw_text,
-                    fallback=fallback,
-                )
+                return _parse_json_response(response.content, context=context)
+            except JSONParseError as e:
+                last_error = e
+                last_raw = e.raw_text
+                if graceful_stop_requested():
+                    logger.error(
+                        "JSON parse failed for %s after graceful stop was "
+                        "requested; aborting without retry.",
+                        context,
+                    )
+                    break
+                if attempt < max_attempts:
+                    logger.warning(
+                        "JSON parse failed for %s on attempt %s/%s; retrying "
+                        "the original %s request.",
+                        context,
+                        attempt,
+                        max_attempts,
+                        task,
+                    )
+                else:
+                    logger.error(
+                        "JSON parse failed for %s after %s attempt(s).",
+                        context,
+                        max_attempts,
+                    )
+
+        error = str(last_error) if last_error else "unknown JSON parse error"
+        raw_preview = last_raw[:2000]
+        logger.error(
+            "Fatal JSON parse failure [%s]: %s\nLast raw response:\n%s",
+            context,
+            error,
+            raw_preview,
+        )
+        raise JSONParseError(
+            (
+                f"JSON output for {context} is invalid after "
+                f"{max_attempts} attempt(s): {error}"
+            ),
+            last_raw,
+        )
 
     def _previous_chunk_context(self, chunk_index: int) -> str:
         if chunk_index <= 0:
@@ -201,30 +178,16 @@ class Summarizer:
             chapter_hint=chunk.chapter_title or "",
             previous_context=self._previous_chunk_context(chunk.index),
         )
-        response = self._router.complete(
+        summary = self._complete_and_parse_json(
             prompt,
             system=system,
             context=f"chunk_{chunk.index}",
+            task="chunk_summary",
         )
-        summary = self._parse_or_repair(
-            response.content,
-            context=f"chunk_{chunk.index}",
-            fallback={
-                "schema_version": 2,
-                "chunk_index": chunk.index,
-                "chapter_hint": chunk.chapter_title or "",
-            },
-        )
-
-        if self._state.has_parse_error(summary):
-            logger.error(
-                f"  Chunk {chunk.index}: summary JSON invalid after repair; "
-                "saved error record but not marked done."
-            )
         self._state.save_chunk_summary(
             chunk.index,
             summary,
-            mark_done=not self._state.has_parse_error(summary),
+            mark_done=True,
         )
         return summary
 
@@ -262,52 +225,20 @@ class Summarizer:
                     if s.get("chunk_index") is not None
                 }
             )
-            summary = {
-                "schema_version": 2,
-                "batch_index": batch_index,
-                "chunk_range": {
-                    "start": chunk_indices[0] if chunk_indices else None,
-                    "end": chunk_indices[-1] if chunk_indices else None,
-                },
-                "_parse_error": True,
-                "_parse_context": f"batch_{batch_index}:input_chunks",
-                "_parse_error_message": (
-                    f"Cannot build batch summary; bad_chunks={bad_chunks}, "
-                    f"missing_chunks={missing}"
-                ),
-            }
-            self._state.save_batch_summary(batch_index, summary)
-            logger.error(
-                f"Batch {batch_index}: skipped because chunk summaries are invalid "
-                f"or missing. bad_chunks={bad_chunks}, missing_chunks={missing}"
+            raise RuntimeError(
+                f"Cannot build batch {batch_index} summary; "
+                f"bad_chunks={bad_chunks}, missing_chunks={missing}"
             )
-            return summary
 
         system, prompt = batch_summary_prompt(chunk_summaries, batch_index)
-        response = self._router.complete(
+        summary = self._complete_and_parse_json(
             prompt,
             system=system,
             context=f"batch_{batch_index}",
-        )
-        summary = self._parse_or_repair(
-            response.content,
-            context=f"batch_{batch_index}",
-            fallback={
-                "schema_version": 2,
-                "batch_index": batch_index,
-                "chunk_range": {
-                    "start": chunk_indices[0] if chunk_indices else None,
-                    "end": chunk_indices[-1] if chunk_indices else None,
-                },
-            },
+            task="batch_summary",
         )
 
         self._state.save_batch_summary(batch_index, summary)
-        if self._state.has_parse_error(summary):
-            logger.error(
-                f"Batch {batch_index}: summary JSON invalid after repair; "
-                "saved error record but not marked done."
-            )
         return summary
 
     # ── Story State Update ────────────────────────────────────────────────────
@@ -317,8 +248,7 @@ class Summarizer:
         Merge a batch summary into the global Story State via a deterministic delta.
         """
         if self._state.has_parse_error(batch_summary):
-            logger.error("Story State update skipped because batch summary is invalid.")
-            return self._state.story_state
+            raise RuntimeError("Story State update cannot use an invalid batch summary.")
 
         if batch_index is not None and self._state.is_state_update_done(batch_index):
             cached = self._state.load_state_delta(batch_index)
@@ -326,30 +256,24 @@ class Summarizer:
                 logger.info(f"State update {batch_index}: already done, skipping.")
                 return self._state.story_state
 
-        current_state = self._state.story_state
-        system, prompt = story_state_delta_prompt(current_state, batch_summary)
-        response = self._router.complete(
+        state_context = self._state.build_story_state_context(batch_summary)
+        system, prompt = story_state_delta_prompt(state_context, batch_summary)
+        logger.info(
+            "State update %s: built bounded state context "
+            "(chars=%s, related_entities=%s).",
+            batch_index,
+            len(json.dumps(state_context, ensure_ascii=False)),
+            state_context.get("context_stats", {}).get("related_entity_count"),
+        )
+        delta = self._complete_and_parse_json(
             prompt,
             system=system,
             context=f"story_state_delta:{batch_index}",
-        )
-        delta = self._parse_or_repair(
-            response.content,
-            context="story_state_delta",
-            fallback={
-                "schema_version": 2,
-                "batch_index": batch_index,
-            },
+            task="state_delta",
         )
         if batch_index is not None:
             delta.setdefault("batch_index", batch_index)
             self._state.save_state_delta(batch_index, delta)
-        if self._state.has_parse_error(delta):
-            logger.error(
-                f"State update {batch_index}: delta JSON invalid after repair; "
-                "saved error record but not applied."
-            )
-            return self._state.story_state
         self._state.apply_story_state_delta(delta)
         if batch_index is not None:
             self._state.mark_state_update_done(batch_index)

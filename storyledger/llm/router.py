@@ -176,7 +176,8 @@ class LLMRouter:
 
     def __init__(self, llm_config: LLMConfig):
         self._config = llm_config
-        self._registry = ModelRegistry()
+        self._default_registry = ModelRegistry()
+        self._task_registries: dict[str, ModelRegistry] = {}
 
         if llm_config.rate_limit.enabled:
             self._rate_limiter: Optional[TokenBucketRateLimiter] = \
@@ -188,16 +189,16 @@ class LLMRouter:
         for model in llm_config.models:
             try:
                 client = build_client_for_model(model)
-                self._registry.register(model, client)
+                self._default_registry.register(model, client)
                 logger.info(f"Model registered: {model.id}")
             except Exception as e:
                 logger.warning(f"Could not init model '{model.id}': {e} — skipped.", e)
 
-        if len(self._registry) == 0:
+        if len(self._default_registry) == 0:
             raise RuntimeError(
                 "No usable models could be initialized. Check your config and API keys."
             )
-        active = self._registry.peek()
+        active = self._default_registry.peek()
         if active:
             logger.info(
                 "Initial LLM model | provider=%s model=%s id=%s",
@@ -205,21 +206,59 @@ class LLMRouter:
                 active.model.model,
                 active.model.id,
             )
+        for task_name, task_models in llm_config.task_models.items():
+            registry = ModelRegistry()
+            for model in task_models:
+                try:
+                    client = build_client_for_model(model)
+                    registry.register(model, client)
+                    logger.info(
+                        "Model registered | route=%s id=%s max_tokens=%s temperature=%s",
+                        task_name,
+                        model.id,
+                        model.max_tokens,
+                        model.temperature,
+                    )
+                except Exception as e:
+                    logger.warning(
+                        f"Could not init model '{model.id}' for route '{task_name}': {e}"
+                    )
+            if len(registry) == 0:
+                raise RuntimeError(
+                    f"No usable models could be initialized for task '{task_name}'."
+                )
+            self._task_registries[task_name] = registry
+            active = registry.peek()
+            if active:
+                logger.info(
+                    "Initial LLM model | route=%s provider=%s model=%s id=%s",
+                    task_name,
+                    active.model.provider,
+                    active.model.model,
+                    active.model.id,
+                )
+
+    def _registry_for_task(self, task: Optional[str]) -> tuple[str, ModelRegistry]:
+        if task and task in self._task_registries:
+            return task, self._task_registries[task]
+        return "default", self._default_registry
 
     def complete(
         self,
         prompt: str,
         system: Optional[str] = None,
         context: Optional[str] = None,
+        task: Optional[str] = None,
     ) -> LLMResponse:
         retry_cfg = self._config.retry
+        route_name, registry = self._registry_for_task(task)
 
         while True:
-            entry = self._registry.peek()
+            entry = registry.peek()
             if entry is None:
                 raise RuntimeError(
-                    "All models have been deregistered after repeated failures. "
-                    "Check your API keys and model availability."
+                    f"All models for route '{route_name}' have been deregistered "
+                    "after repeated failures. Check your API keys and model availability."
                 )
 
             try:
@@ -227,8 +266,9 @@ class LLMRouter:
                     self._rate_limiter.acquire()
 
                 logger.info(
-                    "LLM request | context=%s provider=%s model=%s attempt=%s/%s "
+                    "LLM request | route=%s context=%s provider=%s model=%s attempt=%s/%s "
                     "max_tokens=%s temperature=%s json_mode=%s prompt_chars=%s system_chars=%s",
+                    route_name,
                     context or "-",
                     entry.model.provider,
                     entry.model.model,
@@ -247,8 +287,9 @@ class LLMRouter:
                     context=context,
                 )
                 logger.info(
-                    "LLM response | context=%s provider=%s model=%s "
+                    "LLM response | route=%s context=%s provider=%s model=%s "
                     "prompt_tokens=%s completion_tokens=%s response_chars=%s",
+                    route_name,
                     context or "-",
                     response.provider,
                     response.model,
@@ -269,20 +310,27 @@ class LLMRouter:
 
                 if entry.fail_count >= retry_cfg.max_attempts:
                     logger.warning(
-                        f"LLM failed | context={context or '-'} model={entry.model.id} "
+                        f"LLM failed | route={route_name} context={context or '-'} "
+                        f"model={entry.model.id} "
                         f"failures={entry.fail_count}: {e} "
                         f"— deregistering, switching to next model."
                     )
-                    self._registry.pop()
-                    if len(self._registry) == 0:
+                    registry.pop()
+                    if len(registry) == 0:
                         raise RuntimeError(
-                            f"All models exhausted. Last error on {entry.model.id}: {e}"
+                            f"All models exhausted for route '{route_name}'. "
+                            f"Last error on {entry.model.id}: {e}"
                         )
-                    next_entry = self._registry.peek()
-                    logger.info(f"Now using model: {next_entry.model.id}")
+                    next_entry = registry.peek()
+                    logger.info(
+                        "Now using model for route %s: %s",
+                        route_name,
+                        next_entry.model.id,
+                    )
                 else:
                     logger.warning(
-                        f"LLM failed | context={context or '-'} model={entry.model.id} "
+                        f"LLM failed | route={route_name} context={context or '-'} "
+                        f"model={entry.model.id} "
                         f"attempt={entry.fail_count}/{retry_cfg.max_attempts}: {e} "
                         f"— retrying in {backoff:.1f}s."
                     )

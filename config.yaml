@@ -26,6 +26,7 @@ llm:
   # ── Retry ─────────────────────────────────────────────────────────────────────
   retry:
     max_attempts: 1            # per-model attempts before moving to next model
+    json_parse_max_attempts: 3 # retry the original LLM request when JSON parsing fails
     backoff_seconds: 5         # initial backoff in seconds, doubles each attempt
 
   generation:
@@ -49,7 +50,7 @@ llm:
   #   max_tokens   model value, no provider-level default
   providers:
     deepseek:
-      enabled: false
+      enabled: true
       endpoint: "https://api.deepseek.com/v1"
       api_key_env: "DEEPSEEK_API_KEY"
       models:
@@ -87,8 +88,26 @@ llm:
     #     - id: "your-model-name"
     #       max_tokens: 8192
 
+  tasks:
+    chunk_summary:
+      models:
+        - "dashscope/qwen3.6-27b"
+        - "dashscope/gui-plus-2026-02-26"
+      max_tokens: 8192
+
+    batch_summary:
+      models:
+        - "dashscope/gui-plus-2026-02-26"
+        - "dashscope/qwen3.6-27b"
+      max_tokens: 12288
+
+    state_delta:
+      models:
+        - "deepseek/deepseek-v4-flash"
+      max_tokens: 16384
+
 story_state:
-  enabled: false               # when true, batch summaries are merged via delta updates
+  enabled: true               # when true, batch summaries are merged via delta updates
 
 # ─── Output ───────────────────────────────────────────────────────────────────
 output:

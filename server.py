@@ -168,6 +168,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         chunk_files = sorted(progress_dir.glob("chunks/chunk_*.json"))
         batch_files = sorted(progress_dir.glob("batches/batch_*.json"))
         delta_files = sorted(progress_dir.glob("state_deltas/delta_*.json"))
+        batch_parse_errors = self._parse_error_indices(batch_files, "batch_index")
+        state_delta_parse_errors = self._parse_error_indices(delta_files, "batch_index")
+        processed_state_updates = sorted(cp.get("processed_state_updates", []))
+        state_update_gap = self._first_gap_before_later_done(processed_state_updates)
+        blocked_candidates = batch_parse_errors + state_delta_parse_errors
+        if state_update_gap is not None:
+            blocked_candidates.append(state_update_gap)
+        state_update_blocked_at = min(blocked_candidates) if blocked_candidates else None
 
         return {
             "exists": True,
@@ -182,6 +190,10 @@ class DashboardHandler(BaseHTTPRequestHandler):
             "processed_chunks": cp.get("processed_chunks", []),
             "processed_batch_summaries": cp.get("processed_batch_summaries", []),
             "processed_state_updates": cp.get("processed_state_updates", []),
+            "batch_parse_errors": batch_parse_errors,
+            "state_delta_parse_errors": state_delta_parse_errors,
+            "state_update_gap": state_update_gap,
+            "state_update_blocked_at": state_update_blocked_at,
         }
 
     def _get_story_state(self, progress_dir: Path) -> dict:
@@ -216,6 +228,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _list_batches(self, progress_dir: Path) -> list:
         result = []
+        cp_path = progress_dir / "checkpoint.json"
+        cp = self._read_json(cp_path) if cp_path.exists() else {}
+        done_state_updates = set(cp.get("processed_state_updates", []))
         for path in sorted(progress_dir.glob("batches/batch_*.json")):
             data = self._read_json(path)
             plot_core = data.get("plot_core", [])
@@ -233,6 +248,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 "char_count": len(state_changes.get("characters", [])),
                 "relation_count": len(state_changes.get("relations", [])),
                 "faction_count": len(state_changes.get("factions", [])),
+                "parse_error": bool(data.get("_parse_error")),
+                "parse_error_message": data.get("_parse_error_message", ""),
+                "state_update_done": data.get("batch_index") in done_state_updates,
                 "file": path.name,
             })
         return result
@@ -273,6 +291,42 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def _read_json(path: Path) -> dict:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
+
+    @classmethod
+    def _parse_error_indices(cls, paths: list, index_field: str) -> list:
+        result = []
+        for path in paths:
+            try:
+                data = cls._read_json(path)
+            except Exception:
+                continue
+            if not data.get("_parse_error"):
+                continue
+            index = data.get(index_field)
+            if isinstance(index, int):
+                result.append(index)
+                continue
+            parsed = cls._index_from_filename(path)
+            if parsed is not None:
+                result.append(parsed)
+        return sorted(set(result))
+
+    @staticmethod
+    def _first_gap_before_later_done(done_indices: list) -> Optional[int]:
+        if not done_indices:
+            return None
+        done = set(done_indices)
+        for i in range(max(done_indices) + 1):
+            if i not in done:
+                return i
+        return None
+
+    @staticmethod
+    def _index_from_filename(path: Path) -> Optional[int]:
+        digits = path.stem.rsplit("_", 1)[-1]
+        if not digits.isdigit():
+            return None
+        return int(digits)
 
 
 def main():

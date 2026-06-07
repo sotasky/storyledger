@@ -198,6 +198,7 @@
   .chunk-cell.done-chunk { background: rgba(124,111,173,0.4); }
   .chunk-cell.done-batch { background: rgba(200,169,110,0.4); }
   .chunk-cell.done-state { background: rgba(90,158,114,0.5); }
+  .chunk-cell.blocked-state { outline: 1px solid var(--state); outline-offset: 1px; }
   .chunk-cell:hover::after {
     content: attr(data-tip);
     position: absolute;
@@ -316,6 +317,8 @@
     background: rgba(255,255,255,0.05); color: var(--text-dim);
     border: 1px solid var(--border);
   }
+  .badge.warn { color: var(--state); border-color: rgba(200,112,112,0.45); background: rgba(200,112,112,0.08); }
+  .badge.ok { color: var(--success); border-color: rgba(90,158,114,0.45); background: rgba(90,158,114,0.08); }
 
   /* ── Detail panel ── */
   .detail-overlay {
@@ -444,6 +447,7 @@
           <div class="legend-item"><div class="legend-dot" style="background:rgba(90,158,114,0.5)"></div>story state done</div>
           <div class="legend-item"><div class="legend-dot" style="background:rgba(200,169,110,0.4)"></div>batch summary done</div>
           <div class="legend-item"><div class="legend-dot" style="background:rgba(124,111,173,0.4)"></div>chunk summary done</div>
+          <div class="legend-item"><div class="legend-dot" style="background:transparent;border:1px solid var(--state)"></div>state chain blocked</div>
           <div class="legend-item"><div class="legend-dot" style="background:var(--border)"></div>pending</div>
         </div>
         <div class="chunk-grid" id="chunk-grid"></div>
@@ -611,7 +615,11 @@ async function loadProgress() {
     setText('s-batches', doneBatches);
     setText('s-batches-sub', `${doneBatches} 完成`);
     setText('s-states', doneStates);
-    setText('s-states-sub', `${doneStates} 完成`);
+    if (d.state_update_blocked_at !== null && d.state_update_blocked_at !== undefined) {
+      setText('s-states-sub', `${doneStates} 完成 · blocked at batch ${d.state_update_blocked_at}`);
+    } else {
+      setText('s-states-sub', `${doneStates} 完成`);
+    }
 
     setBar('chunks', doneChunks, total);
     setBar('batches', doneBatches, totalBatches);
@@ -649,6 +657,9 @@ function renderChunkGrid(d) {
   const doneChunks  = new Set(d.processed_chunks);
   const doneBatchS  = new Set(d.processed_batch_summaries);
   const doneStates  = new Set(d.processed_state_updates);
+  const batchErrors = new Set(d.batch_parse_errors || []);
+  const deltaErrors = new Set(d.state_delta_parse_errors || []);
+  const blockedAt = d.state_update_blocked_at;
 
   // map chunk → batch
   const batchSize = 5;
@@ -660,7 +671,18 @@ function renderChunkGrid(d) {
     if (doneStates.has(batchIdx))      cell.classList.add('done-state');
     else if (doneBatchS.has(batchIdx)) cell.classList.add('done-batch');
     else if (doneChunks.has(i))        cell.classList.add('done-chunk');
-    cell.setAttribute('data-tip', `chunk ${i} · batch ${batchIdx}`);
+    if (
+      batchErrors.has(batchIdx) ||
+      deltaErrors.has(batchIdx) ||
+      blockedAt === batchIdx
+    ) {
+      cell.classList.add('blocked-state');
+    }
+    const flags = [];
+    if (batchErrors.has(batchIdx)) flags.push('batch JSON error');
+    if (deltaErrors.has(batchIdx)) flags.push('delta JSON error');
+    if (blockedAt === batchIdx) flags.push('state chain blocked');
+    cell.setAttribute('data-tip', `chunk ${i} · batch ${batchIdx}${flags.length ? ' · ' + flags.join(' · ') : ''}`);
     cell.onclick = () => openChunkDetail(i);
     grid.appendChild(cell);
   }
@@ -772,6 +794,8 @@ function renderBatchList(data) {
           <div class="list-item-badges">
             <span class="badge">事件 ${b.event_count}</span>
             <span class="badge">人物 ${b.char_count}</span>
+            ${b.parse_error ? `<span class="badge warn">parse error</span>` : ''}
+            ${b.state_update_done ? `<span class="badge ok">state done</span>` : ''}
           </div>
         </div>
       </div>
@@ -788,6 +812,9 @@ async function openBatchDetail(idx) {
 
 function renderBatchDetail(d) {
   let html = '';
+  if (d._parse_error) {
+    html += field('Parse Error', `<div class="plot-text" style="font-size:13px;color:var(--state)">${esc(d._parse_error_message || 'invalid JSON')}</div>`);
+  }
   const plotCore = d.plot_core || [];
   if (plotCore.length) html += field('Plot Core', plotCore.map(p =>
     `<div class="timeline-item"><div class="timeline-dot"></div><div class="timeline-content">

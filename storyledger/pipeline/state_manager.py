@@ -192,6 +192,61 @@ class StateManager:
             return self._read_json(path)
         return None
 
+    def first_missing_state_update_before(self, batch_index: int) -> Optional[int]:
+        done = set(self._checkpoint.processed_state_updates)
+        for i in range(batch_index):
+            if i not in done:
+                return i
+        return None
+
+    def build_story_state_context(self, batch_summary: dict) -> dict:
+        state = self._story_state or empty_story_state()
+        related = self._extract_batch_entities(batch_summary)
+        related = self._expand_related_entities(related, state.get("entity_aliases", {}))
+
+        recent_timeline = self._recent_items(state.get("timeline", []), limit=30)
+        relevant_timeline = self._filter_items_by_entities(
+            state.get("timeline", []),
+            related,
+            limit=20,
+        )
+
+        context = {
+            "schema_version": state.get("schema_version", 2),
+            "context_kind": "bounded_story_state_context",
+            "batch_index": batch_summary.get("batch_index") if isinstance(batch_summary, dict) else None,
+            "global_brief": self._tail_text(state.get("main_plot", ""), 4000),
+            "recent_timeline": self._dedupe_items(relevant_timeline + recent_timeline),
+            "relevant_characters": self._relevant_characters(state, related),
+            "relevant_relations": self._relevant_relations(state, related),
+            "relevant_factions": self._relevant_factions(state, related),
+            "active_foreshadowing": self._recent_items(
+                state.get("foreshadowing", {}).get("open", [])
+                if isinstance(state.get("foreshadowing"), dict)
+                else [],
+                limit=50,
+            ),
+            "recent_resolved_foreshadowing": self._recent_items(
+                state.get("foreshadowing", {}).get("resolved", [])
+                if isinstance(state.get("foreshadowing"), dict)
+                else [],
+                limit=20,
+            ),
+            "entity_aliases": self._relevant_aliases(state, related),
+            "worldbuilding_brief": self._worldbuilding_brief(state, related),
+            "recent_filler_log": self._recent_items(state.get("filler_log", []), limit=20),
+            "context_stats": {
+                "related_entity_count": len(related),
+                "total_timeline_count": len(state.get("timeline", []))
+                if isinstance(state.get("timeline"), list)
+                else 0,
+                "total_character_count": len(state.get("characters", {}))
+                if isinstance(state.get("characters"), dict)
+                else 0,
+            },
+        }
+        return context
+
     def apply_story_state_delta(self, delta: dict) -> dict:
         state = self._story_state or empty_story_state()
         state.setdefault("schema_version", 2)
@@ -238,10 +293,229 @@ class StateManager:
         return str(value).strip()
 
     @classmethod
+    def _dedupe_items(cls, items: list) -> list:
+        result = []
+        seen = set()
+        for item in items:
+            key = cls._canonical_key(item)
+            if key and key not in seen:
+                result.append(item)
+                seen.add(key)
+        return result
+
+    @staticmethod
+    def _tail_text(value: object, max_chars: int) -> str:
+        text = str(value or "").strip()
+        if len(text) <= max_chars:
+            return text
+        return text[-max_chars:]
+
+    @staticmethod
+    def _recent_items(items: object, limit: int) -> list:
+        if not isinstance(items, list):
+            return []
+        if limit <= 0:
+            return []
+        return items[-limit:]
+
+    @staticmethod
+    def _strings_from(value: object) -> list[str]:
+        if isinstance(value, str):
+            text = value.strip()
+            return [text] if text else []
+        if isinstance(value, list):
+            result = []
+            for item in value:
+                result.extend(StateManager._strings_from(item))
+            return result
+        return []
+
+    @classmethod
+    def _extract_batch_entities(cls, batch_summary: dict) -> set[str]:
+        if not isinstance(batch_summary, dict):
+            return set()
+
+        related: set[str] = set()
+
+        for event in batch_summary.get("key_events", []) or []:
+            if isinstance(event, dict):
+                related.update(cls._strings_from(event.get("characters", [])))
+
+        changes = batch_summary.get("state_changes", {}) or {}
+        if isinstance(changes, dict):
+            for char in changes.get("characters", []) or []:
+                if isinstance(char, dict):
+                    related.update(cls._strings_from(char.get("canonical_name", "")))
+                    related.update(cls._strings_from(char.get("aliases", [])))
+
+            for rel in changes.get("relations", []) or []:
+                if isinstance(rel, dict):
+                    related.update(cls._strings_from(rel.get("from", "")))
+                    related.update(cls._strings_from(rel.get("to", "")))
+
+            for faction in changes.get("factions", []) or []:
+                if isinstance(faction, dict):
+                    related.update(cls._strings_from(faction.get("canonical_name", "")))
+                    related.update(cls._strings_from(faction.get("aliases", [])))
+                    related.update(cls._strings_from(faction.get("members", [])))
+
+            for item in changes.get("worldbuilding", []) or []:
+                if isinstance(item, dict):
+                    related.update(cls._strings_from(item.get("name", "")))
+
+        for thread_key in ("open_threads", "resolved_threads"):
+            for thread in batch_summary.get(thread_key, []) or []:
+                if isinstance(thread, dict):
+                    related.update(cls._strings_from(thread.get("related_entities", [])))
+
+        for entity in batch_summary.get("entity_registry_delta", []) or []:
+            if isinstance(entity, dict):
+                related.update(cls._strings_from(entity.get("canonical_name", "")))
+                related.update(cls._strings_from(entity.get("aliases", [])))
+
+        return {name for name in related if name}
+
+    @staticmethod
+    def _expand_related_entities(related: set[str], aliases: object) -> set[str]:
+        expanded = set(related)
+        if not isinstance(aliases, dict):
+            return expanded
+
+        changed = True
+        while changed:
+            changed = False
+            for alias, canonical in aliases.items():
+                alias = str(alias).strip()
+                canonical = str(canonical).strip()
+                if not alias or not canonical:
+                    continue
+                if alias in expanded and canonical not in expanded:
+                    expanded.add(canonical)
+                    changed = True
+                if canonical in expanded and alias not in expanded:
+                    expanded.add(alias)
+                    changed = True
+        return expanded
+
+    @classmethod
+    def _item_mentions_entities(cls, item: object, names: set[str]) -> bool:
+        if not names:
+            return False
+        text = cls._canonical_key(item)
+        return any(name and name in text for name in names)
+
+    @classmethod
+    def _filter_items_by_entities(cls, items: object, names: set[str], limit: int) -> list:
+        if not isinstance(items, list) or not names:
+            return []
+        matches = [item for item in items if cls._item_mentions_entities(item, names)]
+        return matches[-limit:] if limit > 0 else []
+
+    @classmethod
+    def _relevant_characters(cls, state: dict, related: set[str]) -> dict:
+        characters = state.get("characters", {})
+        if not isinstance(characters, dict) or not related:
+            return {}
+
+        result = {}
+        for name, info in characters.items():
+            info = info if isinstance(info, dict) else {}
+            aliases = cls._strings_from(info.get("aliases", []))
+            if name not in related and not any(alias in related for alias in aliases):
+                continue
+            result[name] = {
+                "aliases": aliases,
+                "status": cls._tail_text(info.get("status", ""), 800),
+                "goals": cls._tail_text(info.get("goals", ""), 800),
+                "abilities": info.get("abilities", []) if isinstance(info.get("abilities"), list) else [],
+                "recent_development": cls._tail_text(info.get("development", ""), 1200),
+            }
+        return result
+
+    @classmethod
+    def _relevant_relations(cls, state: dict, related: set[str]) -> list:
+        relations = state.get("character_relations", [])
+        if not isinstance(relations, list) or not related:
+            return []
+
+        result = []
+        for rel in relations:
+            if not isinstance(rel, dict):
+                continue
+            source = str(rel.get("from") or "").strip()
+            target = str(rel.get("to") or "").strip()
+            if source not in related and target not in related:
+                continue
+            result.append({
+                "from": source,
+                "to": target,
+                "relation": cls._tail_text(rel.get("relation", ""), 600),
+                "change": cls._tail_text(rel.get("change", ""), 600),
+                "recent_history": cls._tail_text(rel.get("history", ""), 1000),
+            })
+        return result[-50:]
+
+    @classmethod
+    def _relevant_factions(cls, state: dict, related: set[str]) -> dict:
+        factions = state.get("factions", {})
+        if not isinstance(factions, dict) or not related:
+            return {}
+
+        result = {}
+        for name, info in factions.items():
+            info = info if isinstance(info, dict) else {}
+            aliases = cls._strings_from(info.get("aliases", []))
+            members = cls._strings_from(info.get("members", []))
+            if (
+                name not in related
+                and not any(alias in related for alias in aliases)
+                and not any(member in related for member in members)
+            ):
+                continue
+            result[name] = {
+                "aliases": aliases,
+                "status": cls._tail_text(info.get("status", ""), 800),
+                "members": members,
+                "goals": cls._tail_text(info.get("goals", ""), 800),
+                "relations": info.get("relations", []) if isinstance(info.get("relations"), list) else [],
+                "recent_development": cls._tail_text(info.get("development", ""), 1200),
+            }
+        return result
+
+    @classmethod
+    def _relevant_aliases(cls, state: dict, related: set[str]) -> dict:
+        aliases = state.get("entity_aliases", {})
+        if not isinstance(aliases, dict) or not related:
+            return {}
+        result = {}
+        for alias, canonical in aliases.items():
+            alias_text = str(alias).strip()
+            canonical_text = str(canonical).strip()
+            if alias_text in related or canonical_text in related:
+                result[alias_text] = canonical_text
+        return result
+
+    @classmethod
+    def _worldbuilding_brief(cls, state: dict, related: set[str]) -> dict:
+        world = state.get("worldbuilding", {})
+        if not isinstance(world, dict):
+            return {"rules": [], "locations": [], "items": [], "other": []}
+
+        result = {}
+        for key in ("rules", "locations", "items", "other"):
+            values = world.get(key, [])
+            if not isinstance(values, list):
+                result[key] = []
+                continue
+            relevant = cls._filter_items_by_entities(values, related, limit=20)
+            recent = cls._recent_items(values, limit=10)
+            result[key] = cls._dedupe_items(relevant + recent)
+        return result
+
+    @classmethod
     def _append_unique_items(cls, target: list, items: object):
         if not isinstance(items, list):
-            return
-        seen = {cls._canonical_key(item) for item in target}
+            seen = {cls._canonical_key(item) for item in target}
         for item in items:
             key = cls._canonical_key(item)
             if key and key not in seen:
@@ -267,7 +541,7 @@ class StateManager:
         current = str(state.get("main_plot") or "").strip()
         if text in current:
             return
-        state["main_plot"] = f"{current}\n{text}".strip() if current else text
+        state["main_plot"] = f"{current}\n\n{text}".strip() if current else text
 
     @classmethod
     def _merge_list_field(cls, target: dict, field: str, values: object):
@@ -287,6 +561,9 @@ class StateManager:
         if not current:
             target[field] = value
         elif value not in current:
+            target[field] = f"{current}\n\n{value}"
+            return
+            return
             target[field] = f"{current}；{value}"
 
     @classmethod
