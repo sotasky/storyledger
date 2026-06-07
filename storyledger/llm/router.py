@@ -14,6 +14,8 @@ Rate limiting is global across all models (one shared token bucket).
 
 import time
 import logging
+import queue
+import threading
 from collections import deque
 from typing import Optional
 
@@ -21,6 +23,21 @@ from storyledger.llm.base import BaseLLMClient, LLMResponse
 from storyledger.config import LLMConfig, ModelInstance
 
 logger = logging.getLogger(__name__)
+_GRACEFUL_STOP_REQUESTED = threading.Event()
+
+
+def request_graceful_stop(context: str = ""):
+    if not _GRACEFUL_STOP_REQUESTED.is_set():
+        _GRACEFUL_STOP_REQUESTED.set()
+        logger.warning(
+            "Graceful stop requested%s. Waiting for the current LLM request to "
+            "finish and be saved. Press Ctrl+C again to force exit.",
+            f" during {context}" if context else "",
+        )
+
+
+def graceful_stop_requested() -> bool:
+    return _GRACEFUL_STOP_REQUESTED.is_set()
 
 
 # ── Rate Limiter ──────────────────────────────────────────────────────────────
@@ -95,6 +112,55 @@ def build_client_for_model(model: ModelInstance) -> BaseLLMClient:
 
 # ── LLM Router ────────────────────────────────────────────────────────────────
 
+def _complete_interruptibly(
+    client: BaseLLMClient,
+    prompt: str,
+    system: Optional[str],
+    context: Optional[str] = None,
+) -> LLMResponse:
+    """
+    Run the blocking SDK request off the main thread.
+
+    First Ctrl+C requests a graceful stop and keeps waiting for the current LLM
+    result so it can be parsed and saved. A second Ctrl+C forces interruption.
+    """
+    result_queue: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=1)
+
+    def worker():
+        try:
+            response = client.complete(prompt, system=system)
+        except BaseException as exc:
+            result_queue.put(("error", exc))
+        else:
+            result_queue.put(("ok", response))
+
+    thread = threading.Thread(
+        target=worker,
+        name="storyledger-llm-request",
+        daemon=True,
+    )
+    thread.start()
+
+    while True:
+        try:
+            status, payload = result_queue.get(timeout=0.2)
+            break
+        except queue.Empty:
+            continue
+        except KeyboardInterrupt:
+            if graceful_stop_requested():
+                logger.warning("Second Ctrl+C received; forcing interruption.")
+                raise
+            request_graceful_stop(context or "")
+            continue
+
+    if status == "ok":
+        return payload  # type: ignore[return-value]
+    if isinstance(payload, BaseException):
+        raise payload
+    raise RuntimeError(f"LLM worker failed with non-exception payload: {payload}")
+
+
 class LLMRouter:
     """
     Routes requests through a ModelRegistry using peek/pop semantics.
@@ -131,8 +197,21 @@ class LLMRouter:
             raise RuntimeError(
                 "No usable models could be initialized. Check your config and API keys."
             )
+        active = self._registry.peek()
+        if active:
+            logger.info(
+                "Initial LLM model | provider=%s model=%s id=%s",
+                active.model.provider,
+                active.model.model,
+                active.model.id,
+            )
 
-    def complete(self, prompt: str, system: Optional[str] = None) -> LLMResponse:
+    def complete(
+        self,
+        prompt: str,
+        system: Optional[str] = None,
+        context: Optional[str] = None,
+    ) -> LLMResponse:
         retry_cfg = self._config.retry
 
         while True:
@@ -147,8 +226,36 @@ class LLMRouter:
                 if self._rate_limiter:
                     self._rate_limiter.acquire()
 
-                logger.debug(f"LLM request | model={entry.model.id} fail_count={entry.fail_count}")
-                response = entry.client.complete(prompt, system=system)
+                logger.info(
+                    "LLM request | context=%s provider=%s model=%s attempt=%s/%s "
+                    "max_tokens=%s temperature=%s json_mode=%s prompt_chars=%s system_chars=%s",
+                    context or "-",
+                    entry.model.provider,
+                    entry.model.model,
+                    entry.fail_count + 1,
+                    retry_cfg.max_attempts,
+                    entry.model.max_tokens,
+                    entry.model.temperature,
+                    entry.model.json_mode,
+                    len(prompt or ""),
+                    len(system or ""),
+                )
+                response = _complete_interruptibly(
+                    entry.client,
+                    prompt,
+                    system,
+                    context=context,
+                )
+                logger.info(
+                    "LLM response | context=%s provider=%s model=%s "
+                    "prompt_tokens=%s completion_tokens=%s response_chars=%s",
+                    context or "-",
+                    response.provider,
+                    response.model,
+                    response.prompt_tokens,
+                    response.completion_tokens,
+                    len(response.content or ""),
+                )
 
                 # Success: reset fail counter, keep at head
                 if entry.fail_count > 0:
@@ -162,7 +269,8 @@ class LLMRouter:
 
                 if entry.fail_count >= retry_cfg.max_attempts:
                     logger.warning(
-                        f"Model {entry.model.id} failed {entry.fail_count} time(s): {e} "
+                        f"LLM failed | context={context or '-'} model={entry.model.id} "
+                        f"failures={entry.fail_count}: {e} "
                         f"— deregistering, switching to next model."
                     )
                     self._registry.pop()
@@ -174,7 +282,8 @@ class LLMRouter:
                     logger.info(f"Now using model: {next_entry.model.id}")
                 else:
                     logger.warning(
-                        f"Model {entry.model.id} failed ({entry.fail_count}/{retry_cfg.max_attempts}): {e} "
+                        f"LLM failed | context={context or '-'} model={entry.model.id} "
+                        f"attempt={entry.fail_count}/{retry_cfg.max_attempts}: {e} "
                         f"— retrying in {backoff:.1f}s."
                     )
                     time.sleep(backoff)

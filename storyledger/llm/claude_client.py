@@ -23,6 +23,7 @@ class ClaudeClient(BaseLLMClient):
         self._client = anthropic.Anthropic(api_key=api_key)
         self._model = config.model
         self._max_tokens = config.max_tokens
+        self._temperature = config.temperature
 
     @property
     def provider_name(self) -> str:
@@ -34,6 +35,8 @@ class ClaudeClient(BaseLLMClient):
             "max_tokens": self._max_tokens,
             "messages": [{"role": "user", "content": prompt}],
         }
+        if self._temperature is not None:
+            kwargs["temperature"] = self._temperature
         if system:
             kwargs["system"] = system
 

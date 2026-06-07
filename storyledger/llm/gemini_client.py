@@ -26,6 +26,7 @@ class GeminiClient(BaseLLMClient):
         genai.configure(api_key=api_key)
         self._model_name = config.model
         self._max_tokens = config.max_tokens
+        self._temperature = config.temperature
         self._genai = genai
 
     @property
@@ -37,7 +38,10 @@ class GeminiClient(BaseLLMClient):
         model = self._genai.GenerativeModel(self._model_name)
         response = model.generate_content(
             full_prompt,
-            generation_config={"max_output_tokens": self._max_tokens},
+            generation_config={
+                "max_output_tokens": self._max_tokens,
+                **({} if self._temperature is None else {"temperature": self._temperature}),
+            },
         )
         content = response.text
 

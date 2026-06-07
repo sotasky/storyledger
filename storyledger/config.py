@@ -20,6 +20,7 @@ class Config:
         self.input    = InputConfig(raw.get("input", {}))
         self.chunking = ChunkingConfig(raw.get("chunking", {}))
         self.llm      = LLMConfig(raw.get("llm", {}))
+        self.story_state = StoryStateConfig(raw.get("story_state", {}))
         self.output   = OutputConfig(raw.get("output", {}))
         self.progress = ProgressConfig(raw.get("progress", {}))
         self.logging  = LoggingConfig(raw.get("logging", {}))
@@ -43,6 +44,7 @@ class ChunkingConfig:
         ])
         self.chunk_tokens: int = raw.get("chunk_tokens", 2000)
         self.batch_size: int   = raw.get("batch_size", 5)
+        self.overlap_tokens: int = raw.get("overlap_tokens", 200)
 
 
 class RateLimitConfig:
@@ -55,6 +57,17 @@ class RetryConfig:
     def __init__(self, raw: dict):
         self.max_attempts: int       = raw.get("max_attempts", 3)
         self.backoff_seconds: float  = raw.get("backoff_seconds", 5.0)
+
+
+class GenerationConfig:
+    def __init__(self, raw: dict):
+        self.temperature: Optional[float] = raw.get("temperature", 0)
+        self.json_mode: bool = raw.get("json_mode", True)
+
+
+class StoryStateConfig:
+    def __init__(self, raw: dict):
+        self.enabled: bool = raw.get("enabled", False)
 
 
 class OutputConfig:
@@ -106,6 +119,8 @@ class ModelInstance:
         max_tokens: int,
         api_key_env: Optional[str],
         base_url: Optional[str],
+        temperature: Optional[float],
+        json_mode: bool,
     ):
         self.provider: str              = provider_name
         self.model_name: str            = model_id          # as-is, passed to API
@@ -113,6 +128,8 @@ class ModelInstance:
         self.max_tokens: int            = max_tokens
         self.api_key_env: Optional[str] = api_key_env
         self.base_url: Optional[str]    = base_url
+        self.temperature: Optional[float] = temperature
+        self.json_mode: bool = json_mode
 
     @property
     def api_key(self) -> Optional[str]:
@@ -142,6 +159,7 @@ class LLMConfig:
     def __init__(self, raw: dict):
         self.rate_limit = RateLimitConfig(raw.get("rate_limit", {}))
         self.retry      = RetryConfig(raw.get("retry", {}))
+        self.generation = GenerationConfig(raw.get("generation", {}))
         self.models: list[ModelInstance] = self._expand(raw.get("providers", {}))
 
         if not self.models:
@@ -167,6 +185,8 @@ class LLMConfig:
 
             p_endpoint:    Optional[str] = p_raw.get("endpoint")
             p_api_key_env: Optional[str] = p_raw.get("api_key_env")
+            p_temperature: Optional[float] = p_raw.get("temperature", self.generation.temperature)
+            p_json_mode: bool = p_raw.get("json_mode", self.generation.json_mode)
             builtin_url:   Optional[str] = _BUILTIN_ENDPOINTS.get(provider_name)
 
             for m_raw in p_raw.get("models", []):
@@ -181,6 +201,8 @@ class LLMConfig:
                     )
 
                 max_tokens = m_raw.get("max_tokens", 4096)
+                temperature = m_raw.get("temperature", p_temperature)
+                json_mode = m_raw.get("json_mode", p_json_mode)
 
                 # api_key_env: model overrides provider
                 api_key_env = m_raw.get("api_key_env") or p_api_key_env
@@ -194,6 +216,8 @@ class LLMConfig:
                     max_tokens=max_tokens,
                     api_key_env=api_key_env,
                     base_url=base_url,
+                    temperature=temperature,
+                    json_mode=json_mode,
                 ))
 
         return instances

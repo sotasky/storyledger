@@ -3,15 +3,13 @@ from __future__ import annotations
 """
 Exporter for StoryLedger.
 
-Converts the final Story State into:
-- story_state.json  (full structured data)
-- story_report.md   (human-readable report)
+Converts the current Story State into JSON and a readable Markdown report.
 """
 
 import json
 import logging
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -34,120 +32,175 @@ class Exporter:
 
         if "markdown" in self._formats:
             path = self._dir / f"story_report_{ts}.md"
-            md = self._render_markdown(story_state, source_file)
-            path.write_text(md, encoding="utf-8")
+            path.write_text(self._render_markdown(story_state, source_file), encoding="utf-8")
             exported.append(str(path))
             logger.info(f"Markdown exported: {path}")
 
         return exported
 
-    # ── JSON ──────────────────────────────────────────────────────────────────
-
-    def _write_json(self, path: Path, data: dict):
+    @staticmethod
+    def _write_json(path: Path, data: dict):
         with open(path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
-    # ── Markdown ──────────────────────────────────────────────────────────────
+    @staticmethod
+    def _join(values) -> str:
+        if not values:
+            return ""
+        if isinstance(values, list):
+            return "、".join(str(v) for v in values if v)
+        return str(values)
+
+    @staticmethod
+    def _source_text(item: dict) -> str:
+        source = item.get("source")
+        if not isinstance(source, dict):
+            return ""
+        parts = []
+        if source.get("batch_index") is not None:
+            parts.append(f"batch {source.get('batch_index')}")
+        if source.get("chunk_index") is not None:
+            parts.append(f"chunk {source.get('chunk_index')}")
+        if source.get("sequence_in_chunk") is not None:
+            parts.append(f"seq {source.get('sequence_in_chunk')}")
+        return ", ".join(parts)
 
     def _render_markdown(self, s: dict, source_file: str) -> str:
         lines = []
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         lines += [
-            "# StoryLedger — 故事分析报告",
+            "# StoryLedger 故事分析报告",
             "",
             f"> 生成时间：{ts}  ",
-            f"> 来源文件：{source_file or '未知'}",
+            f"> 来源文件：{source_file or '未知'}  ",
+            f"> Schema：v{s.get('schema_version', 1)}",
             "",
             "---",
             "",
         ]
 
-        # 1. 主线剧情
-        lines += ["## 📖 主线剧情", "", s.get("main_plot", "（暂无）"), "", "---", ""]
+        lines += ["## 主线剧情", ""]
+        lines.append(s.get("main_plot") or "（暂无）")
+        lines += ["", "---", ""]
 
-        # 2. 关键事件时间线
-        lines += ["## 🕒 关键事件时间线", ""]
+        lines += ["## 关键事件时间线", ""]
         timeline = s.get("timeline", [])
         if timeline:
             for item in timeline:
-                chars = "、".join(item.get("characters", []))
-                lines.append(f"- **{item.get('event', '')}**")
+                if not isinstance(item, dict):
+                    lines.append(f"- {item}")
+                    continue
+                event = item.get("event", "")
+                meta = []
+                if item.get("event_type"):
+                    meta.append(str(item["event_type"]))
+                if item.get("importance") is not None:
+                    meta.append(f"importance={item['importance']}")
+                source = self._source_text(item)
+                if source:
+                    meta.append(source)
+                suffix = f" ({'; '.join(meta)})" if meta else ""
+                lines.append(f"- **{event}**{suffix}")
+                chars = self._join(item.get("characters", []))
                 if chars:
                     lines.append(f"  - 相关人物：{chars}")
-                sig = item.get("significance", "")
-                if sig:
-                    lines.append(f"  - 重要性：{sig}")
+                if item.get("significance"):
+                    lines.append(f"  - 重要性：{item['significance']}")
+                if item.get("evidence_quote"):
+                    lines.append(f"  - 证据：{item['evidence_quote']}")
         else:
             lines.append("（暂无）")
         lines += ["", "---", ""]
 
-        # 3. 人物状态
-        lines += ["## 👤 人物状态", ""]
+        lines += ["## 人物状态", ""]
         characters = s.get("characters", {})
         if characters:
             for name, info in characters.items():
+                info = info if isinstance(info, dict) else {}
                 lines.append(f"### {name}")
-                lines.append(f"- **当前状态**：{info.get('status', '')}")
-                lines.append(f"- **当前目标**：{info.get('goals', '')}")
-                abilities = info.get("abilities", [])
+                aliases = self._join(info.get("aliases", []))
+                if aliases:
+                    lines.append(f"- 别名：{aliases}")
+                if info.get("status"):
+                    lines.append(f"- 当前状态：{info['status']}")
+                if info.get("goals"):
+                    lines.append(f"- 当前目标：{info['goals']}")
+                abilities = self._join(info.get("abilities", []))
                 if abilities:
-                    lines.append(f"- **能力特点**：{'、'.join(abilities)}")
-                dev = info.get("development", "")
-                if dev:
-                    lines.append(f"- **发展轨迹**：{dev}")
+                    lines.append(f"- 能力/身份：{abilities}")
+                if info.get("development"):
+                    lines.append(f"- 发展轨迹：{info['development']}")
                 lines.append("")
         else:
             lines.append("（暂无）")
         lines += ["---", ""]
 
-        # 4. 人物关系
-        lines += ["## 🔗 人物关系", ""]
+        lines += ["## 人物关系", ""]
         relations = s.get("character_relations", [])
         if relations:
-            for r in relations:
-                change = f"（变化：{r['change']}）" if r.get("change") else ""
-                history = f" — {r['history']}" if r.get("history") else ""
-                lines.append(
-                    f"- **{r.get('from','')}** → **{r.get('to','')}**：{r.get('relation','')}{change}{history}"
-                )
+            for rel in relations:
+                if not isinstance(rel, dict):
+                    lines.append(f"- {rel}")
+                    continue
+                line = f"- **{rel.get('from', '')}** -> **{rel.get('to', '')}**：{rel.get('relation', '')}"
+                if rel.get("change"):
+                    line += f"（变化：{rel['change']}）"
+                if rel.get("history"):
+                    line += f"；{rel['history']}"
+                lines.append(line)
         else:
             lines.append("（暂无）")
         lines += ["", "---", ""]
 
-        # 5. 势力关系
-        lines += ["## ⚔️ 势力关系", ""]
+        lines += ["## 势力状态", ""]
         factions = s.get("factions", {})
         if factions:
             for name, info in factions.items():
+                info = info if isinstance(info, dict) else {}
                 lines.append(f"### {name}")
-                lines.append(f"- **状态**：{info.get('status', '')}")
-                members = info.get("members", [])
+                aliases = self._join(info.get("aliases", []))
+                if aliases:
+                    lines.append(f"- 别名：{aliases}")
+                if info.get("status"):
+                    lines.append(f"- 状态：{info['status']}")
+                members = self._join(info.get("members", []))
                 if members:
-                    lines.append(f"- **主要成员**：{'、'.join(members)}")
-                lines.append(f"- **目标**：{info.get('goals', '')}")
-                rels = info.get("relations", [])
+                    lines.append(f"- 主要成员：{members}")
+                if info.get("goals"):
+                    lines.append(f"- 目标：{info['goals']}")
+                rels = self._join(info.get("relations", []))
                 if rels:
-                    lines.append(f"- **外部关系**：{'；'.join(rels)}")
+                    lines.append(f"- 外部关系：{rels}")
+                if info.get("development"):
+                    lines.append(f"- 发展：{info['development']}")
                 lines.append("")
         else:
             lines.append("（暂无）")
         lines += ["---", ""]
 
-        # 6. 世界观设定
-        lines += ["## 🌍 世界观设定", ""]
+        aliases = s.get("entity_aliases", {})
+        if aliases:
+            lines += ["## 实体别名表", ""]
+            for alias, canonical in sorted(aliases.items()):
+                if alias != canonical:
+                    lines.append(f"- {alias} -> {canonical}")
+            lines += ["", "---", ""]
+
+        lines += ["## 世界观设定", ""]
         wb = s.get("worldbuilding", {})
-        sections = [
-            ("世界规则", wb.get("rules", [])),
-            ("重要地点", wb.get("locations", [])),
-            ("重要物品", wb.get("items", [])),
-            ("其他设定", wb.get("other", [])),
+        labels = [
+            ("rules", "规则/体系"),
+            ("locations", "重要地点"),
+            ("items", "重要物品"),
+            ("other", "其他设定"),
         ]
         any_wb = False
-        for label, items in sections:
+        for key, label in labels:
+            items = wb.get(key, []) if isinstance(wb, dict) else []
             if items:
                 any_wb = True
-                lines.append(f"**{label}**")
+                lines.append(f"### {label}")
                 for item in items:
                     lines.append(f"- {item}")
                 lines.append("")
@@ -155,27 +208,25 @@ class Exporter:
             lines.append("（暂无）")
         lines += ["---", ""]
 
-        # 7. 伏笔与回收
-        lines += ["## 🎣 伏笔与回收", ""]
+        lines += ["## 伏笔与回收", ""]
         fs = s.get("foreshadowing", {})
-        open_fs = fs.get("open", [])
-        resolved_fs = fs.get("resolved", [])
-        if open_fs:
-            lines.append("**未回收伏笔**")
-            for item in open_fs:
+        open_items = fs.get("open", []) if isinstance(fs, dict) else []
+        resolved_items = fs.get("resolved", []) if isinstance(fs, dict) else []
+        if open_items:
+            lines.append("### 未回收")
+            for item in open_items:
                 lines.append(f"- {item}")
             lines.append("")
-        if resolved_fs:
-            lines.append("**已回收伏笔**")
-            for item in resolved_fs:
+        if resolved_items:
+            lines.append("### 已回收")
+            for item in resolved_items:
                 lines.append(f"- {item}")
             lines.append("")
-        if not open_fs and not resolved_fs:
+        if not open_items and not resolved_items:
             lines.append("（暂无）")
         lines += ["---", ""]
 
-        # 8. 水文压缩记录
-        lines += ["## 💧 低价值水文压缩记录", ""]
+        lines += ["## 低价值内容压缩记录", ""]
         filler = s.get("filler_log", [])
         if filler:
             for i, entry in enumerate(filler, 1):

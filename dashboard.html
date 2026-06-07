@@ -88,6 +88,39 @@
   }
   .refresh-btn:hover { background: rgba(200,169,110,0.15); }
 
+  .run-picker {
+    padding: 14px 16px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .run-label {
+    font-size: 10px;
+    letter-spacing: 0.1em;
+    color: var(--muted);
+    text-transform: uppercase;
+    margin-bottom: 7px;
+  }
+  .run-select {
+    width: 100%;
+    min-width: 0;
+    padding: 7px 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 11px;
+    outline: none;
+  }
+  .run-select:focus { border-color: var(--accent); }
+  .run-select:disabled { color: var(--muted); cursor: not-allowed; }
+  .run-path {
+    margin-top: 7px;
+    color: var(--text-dim);
+    font-size: 10px;
+    line-height: 1.4;
+    word-break: break-all;
+  }
+
   .main { flex: 1; overflow-y: auto; padding: 32px; }
 
   .page { display: none; }
@@ -340,6 +373,13 @@
   <!-- Sidebar -->
   <div class="sidebar">
     <div class="logo">StoryLedger<span>DASHBOARD</span></div>
+    <div class="run-picker">
+      <div class="run-label">Novel</div>
+      <select id="run-select" class="run-select" onchange="switchRun(this.value)">
+        <option value="">Loading...</option>
+      </select>
+      <div id="run-path" class="run-path"></div>
+    </div>
     <nav>
       <div class="nav-item active" data-page="progress" onclick="nav(this)">
         <div class="nav-dot" style="background:var(--success)"></div>进度概览
@@ -451,6 +491,84 @@
 let progressData = null;
 let chunksData = [];
 let batchesData = [];
+let runsData = [];
+let selectedRun = localStorage.getItem('storyledger:selectedRun') || '';
+
+function apiUrl(path, params = {}) {
+  const url = new URL(path, window.location.origin);
+  Object.entries(params).forEach(([key, value]) => {
+    if (value !== undefined && value !== null) url.searchParams.set(key, value);
+  });
+  if (selectedRun) url.searchParams.set('run', selectedRun);
+  return url.toString();
+}
+
+async function loadRuns() {
+  try {
+    const data = await fetch('/api/runs').then(r => r.json());
+    runsData = data.runs || [];
+    if (!runsData.length) {
+      selectedRun = '';
+      localStorage.removeItem('storyledger:selectedRun');
+      renderRunSelect();
+      loadProgress();
+      return;
+    }
+    if (!runsData.some(r => r.id === selectedRun)) {
+      selectedRun = data.selected_run || runsData[0].id || '';
+    }
+    localStorage.setItem('storyledger:selectedRun', selectedRun);
+    renderRunSelect();
+    loadProgress();
+  } catch(e) {
+    console.error(e);
+    renderRunSelect();
+    loadProgress();
+  }
+}
+
+function renderRunSelect() {
+  const select = document.getElementById('run-select');
+  const path = document.getElementById('run-path');
+  if (!select || !path) return;
+  if (!runsData.length) {
+    select.innerHTML = '<option value="">No runs found</option>';
+    select.disabled = true;
+    path.textContent = '';
+    return;
+  }
+  select.disabled = false;
+  select.innerHTML = runsData.map(run =>
+    `<option value="${esc(run.id)}">${esc(run.label)}</option>`
+  ).join('');
+  select.value = selectedRun;
+  const current = runsData.find(run => run.id === selectedRun);
+  path.textContent = current ? current.path : '';
+}
+
+function switchRun(runId) {
+  selectedRun = runId;
+  localStorage.setItem('storyledger:selectedRun', selectedRun);
+  renderRunSelect();
+  resetLoadedData();
+  closeDetailDirect();
+  refreshAll();
+}
+
+function resetLoadedData() {
+  progressData = null;
+  chunksData = [];
+  batchesData = [];
+  const story = document.getElementById('story-content');
+  if (story) {
+    story.dataset.loaded = '';
+    story.innerHTML = '<div class="empty">Loading...</div>';
+  }
+  const batchList = document.getElementById('batch-list');
+  if (batchList) batchList.innerHTML = '<div class="empty">Loading...</div>';
+  const chunkList = document.getElementById('chunk-list');
+  if (chunkList) chunkList.innerHTML = '<div class="empty">Loading...</div>';
+}
 
 // ── Navigation ───────────────────────────────────────────────────────────────
 function nav(el) {
@@ -475,9 +593,12 @@ function refreshAll() {
 // ── Progress ──────────────────────────────────────────────────────────────────
 async function loadProgress() {
   try {
-    const d = await fetch('/api/progress').then(r => r.json());
+    const d = await fetch(apiUrl('/api/progress')).then(r => r.json());
     progressData = d;
-    if (d.error) { return; }
+    if (d.error) {
+      renderProgressError(d.error);
+      return;
+    }
 
     const total = d.total_chunks || 1;
     const doneChunks = d.done_chunks;
@@ -498,6 +619,20 @@ async function loadProgress() {
 
     renderChunkGrid(d);
   } catch(e) { console.error(e); }
+}
+
+function renderProgressError(message) {
+  setText('s-chunks', 0);
+  setText('s-chunks-sub', message);
+  setText('s-batches', 0);
+  setText('s-batches-sub', message);
+  setText('s-states', 0);
+  setText('s-states-sub', message);
+  setBar('chunks', 0, 1);
+  setBar('batches', 0, 1);
+  setBar('states', 0, 1);
+  const grid = document.getElementById('chunk-grid');
+  if (grid) grid.innerHTML = `<span style="color:var(--muted);font-size:11px">${esc(message)}</span>`;
 }
 
 function setBar(id, val, total) {
@@ -536,7 +671,7 @@ async function loadStory() {
   const el = document.getElementById('story-content');
   el.dataset.loaded = '1';
   try {
-    const s = await fetch('/api/story_state').then(r => r.json());
+    const s = await fetch(apiUrl('/api/story_state')).then(r => r.json());
     if (s.error) { el.innerHTML = `<div class="empty">${s.error}</div>`; return; }
     el.innerHTML = renderStoryState(s);
   } catch(e) { el.innerHTML = `<div class="empty">加载失败</div>`; }
@@ -620,7 +755,7 @@ function section(title, content) {
 // ── Batches ───────────────────────────────────────────────────────────────────
 async function loadBatches() {
   try {
-    batchesData = await fetch('/api/batches').then(r => r.json());
+    batchesData = await fetch(apiUrl('/api/batches')).then(r => r.json());
     renderBatchList(batchesData);
   } catch(e) {}
 }
@@ -632,7 +767,7 @@ function renderBatchList(data) {
     <div class="list-item" onclick="openBatchDetail(${b.index})">
       <div class="list-item-idx">batch ${b.index}</div>
       <div class="list-item-body">
-        <div class="list-item-title">${esc(b.plot_summary_preview || '（无摘要）')}</div>
+        <div class="list-item-title">${esc(b.plot_core_preview || '（无摘要）')}</div>
         <div class="list-item-meta" style="margin-top:6px">
           <div class="list-item-badges">
             <span class="badge">事件 ${b.event_count}</span>
@@ -644,7 +779,7 @@ function renderBatchList(data) {
 }
 
 async function openBatchDetail(idx) {
-  const d = await fetch(`/api/batch?idx=${idx}`).then(r => r.json());
+  const d = await fetch(apiUrl('/api/batch', {idx})).then(r => r.json());
   if (d.error) return;
   document.getElementById('detail-title').textContent = `Batch ${idx} 详情`;
   document.getElementById('detail-body').innerHTML = renderBatchDetail(d);
@@ -653,27 +788,49 @@ async function openBatchDetail(idx) {
 
 function renderBatchDetail(d) {
   let html = '';
-  if (d.plot_summary) html += field('剧情摘要', `<div class="plot-text" style="font-size:13px">${esc(d.plot_summary)}</div>`);
+  const plotCore = d.plot_core || [];
+  if (plotCore.length) html += field('Plot Core', plotCore.map(p =>
+    `<div class="timeline-item"><div class="timeline-dot"></div><div class="timeline-content">
+      <div class="timeline-event">${esc(p.summary||'')}</div>
+      <div class="timeline-meta">importance=${esc(p.importance ?? '')} · chunks ${(p.source_chunks||[]).join(', ')}</div>
+    </div></div>`).join(''));
   const events = d.key_events || [];
-  if (events.length) html += field('关键事件', events.map(e =>
+  if (events.length) html += field('Key Events', events.map(e =>
     `<div class="timeline-item"><div class="timeline-dot"></div><div class="timeline-content">
       <div class="timeline-event">${esc(e.event||'')}</div>
-      <div class="timeline-meta">${esc((e.characters||[]).join('、'))}</div>
+      <div class="timeline-meta">${esc((e.characters||[]).join('、'))} · ${esc(e.event_type||'')} · importance=${esc(e.importance ?? '')} · chunk ${esc(e.chunk_index ?? '')}</div>
     </div></div>`).join(''));
-  const chars = d.character_updates || [];
-  if (chars.length) html += field('人物更新', `<div class="char-grid">${chars.map(c =>
-    `<div class="char-card"><div class="char-name">${esc(c.name||'')}</div>
-      <div class="char-row"><span class="char-key">状态</span><span class="char-val">${esc(c.status||'')}</span></div>
-      ${c.development?`<div class="char-row"><span class="char-key">发展</span><span class="char-val">${esc(c.development)}</span></div>`:''}
+  const stateChanges = d.state_changes || {};
+  const chars = stateChanges.characters || [];
+  if (chars.length) html += field('Characters', `<div class="char-grid">${chars.map(c =>
+    `<div class="char-card"><div class="char-name">${esc(c.canonical_name||'')}</div>
+      <div class="char-row"><span class="char-key">status</span><span class="char-val">${esc(c.status||'')}</span></div>
+      ${c.development?`<div class="char-row"><span class="char-key">development</span><span class="char-val">${esc(c.development)}</span></div>`:''}
     </div>`).join('')}</div>`);
-  html += field('原始 JSON', `<div class="json-block">${esc(JSON.stringify(d, null, 2))}</div>`);
+  const relations = stateChanges.relations || [];
+  if (relations.length) html += field('Relations', relations.map(r =>
+    `<div class="timeline-item"><div class="timeline-dot"></div><div class="timeline-content">
+      <div class="timeline-event">${esc(r.from||'')} -> ${esc(r.to||'')}</div>
+      <div class="timeline-meta">${esc(r.relation||'')} ${r.change?`· ${esc(r.change)}`:''}</div>
+    </div></div>`).join(''));
+  const factions = stateChanges.factions || [];
+  if (factions.length) html += field('Factions', `<div class="char-grid">${factions.map(f =>
+    `<div class="char-card"><div class="char-name">${esc(f.canonical_name||'')}</div>
+      <div class="char-row"><span class="char-key">status</span><span class="char-val">${esc(f.status||'')}</span></div>
+    </div>`).join('')}</div>`);
+  const openThreads = d.open_threads || [];
+  if (openThreads.length) html += field('Open Threads', openThreads.map(t => `<div class="plot-text" style="font-size:13px">${esc(t.content||'')}</div>`).join(''));
+  const resolvedThreads = d.resolved_threads || [];
+  if (resolvedThreads.length) html += field('Resolved Threads', resolvedThreads.map(t => `<div class="plot-text" style="font-size:13px">${esc(t.content||'')}</div>`).join(''));
+  const discarded = d.discarded_filler || [];
+  if (discarded.length) html += field('Discarded Filler', discarded.map(t => `<div class="plot-text" style="font-size:13px">${esc(t.summary||'')}</div>`).join(''));
+  html += field('Raw JSON', `<div class="json-block">${esc(JSON.stringify(d, null, 2))}</div>`);
   return html;
 }
-
-// ── Chunks ────────────────────────────────────────────────────────────────────
+// ── Chunks ───────────────────────────────────────────────────────────────────
 async function loadChunks() {
   try {
-    chunksData = await fetch('/api/chunks').then(r => r.json());
+    chunksData = await fetch(apiUrl('/api/chunks')).then(r => r.json());
     renderChunkList(chunksData);
   } catch(e) {}
 }
@@ -698,7 +855,7 @@ function renderChunkList(data) {
 }
 
 async function openChunkDetail(idx) {
-  const d = await fetch(`/api/chunk?idx=${idx}`).then(r => r.json());
+  const d = await fetch(apiUrl('/api/chunk', {idx})).then(r => r.json());
   if (d.error) return;
   document.getElementById('detail-title').textContent = `Chunk ${idx} · ${d.chapter_hint || ''}`;
   document.getElementById('detail-body').innerHTML = renderChunkDetail(d);
@@ -753,7 +910,7 @@ function esc(s) {
 }
 
 // ── Init ──────────────────────────────────────────────────────────────────────
-loadProgress();
+loadRuns();
 </script>
 </body>
 </html>

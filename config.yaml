@@ -14,6 +14,7 @@ chunking:
     - 'CHAPTER\s+\d+'
   chunk_tokens: 2000
   batch_size: 5
+  overlap_tokens: 200            # about 10% overlap for better cross-chunk continuity
 
 # ─── LLM ──────────────────────────────────────────────────────────────────────
 llm:
@@ -24,8 +25,12 @@ llm:
 
   # ── Retry ─────────────────────────────────────────────────────────────────────
   retry:
-    max_attempts: 3            # per-model attempts before moving to next model
+    max_attempts: 1            # per-model attempts before moving to next model
     backoff_seconds: 5         # initial backoff in seconds, doubles each attempt
+
+  generation:
+    temperature: 0
+    json_mode: true            # OpenAI-compatible clients retry without it if unsupported
 
   # ── Providers ─────────────────────────────────────────────────────────────────
   # Routing: each request iterates all enabled providers and their enabled models
@@ -58,38 +63,19 @@ llm:
       endpoint: "https://integrate.api.nvidia.com/v1"
       api_key_env: "NVIDIA_API_KEY"
       models:
-        - id: "deepseek-ai/deepseek-v4-flash"
-          max_tokens: 8192
+        - id: "z-ai/glm-5.1"
+          max_tokens: 16384
 
     dashscope:
       enabled: true
       endpoint: "https://dashscope.aliyuncs.com/compatible-mode/v1"
       api_key_env: "DASHSCOPE_API_KEY"
       models:
-        - id: qwen3.6-plus-2026-04-02
-          max_tokens: 8192
-        - id: qwen3.7-max-preview
-          max_tokens: 8192
-        - id: qwen3.6-plus
-          max_tokens: 8192
-        - id: qwen3.5-plus-2026-04-20
-          max_tokens: 8192
-        - id: qwen3.6-max-preview
-          max_tokens: 8192
-        - id: qwen3.7-max
-          max_tokens: 8192
-        - id: qwen3.7-max-2026-05-20
-          max_tokens: 8192
-        - id: qwen3.7-plus-2026-05-26
-          max_tokens: 8192
-        - id: qwen3.6-flash
-          max_tokens: 8192
-        - id: deepseek-v4-pro
-          max_tokens: 8192
-        - id: qwen3.6-27b
-          max_tokens: 8192
         - id: gui-plus-2026-02-26
-          max_tokens: 8192
+          max_tokens: 16384
+        - id: qwen3.6-27b
+          max_tokens: 16384
+
 
 
     # OpenAI-compatible custom endpoint example:
@@ -101,6 +87,9 @@ llm:
     #     - id: "your-model-name"
     #       max_tokens: 8192
 
+story_state:
+  enabled: false               # when true, batch summaries are merged via delta updates
+
 # ─── Output ───────────────────────────────────────────────────────────────────
 output:
   dir: "output"
@@ -110,7 +99,7 @@ output:
 
 # ─── Progress / Checkpoint ────────────────────────────────────────────────────
 progress:
-  dir: ".progress"
+  dir: ".progress"              # actual run dir: .progress/<input_filename>/<extension>/
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
 logging:

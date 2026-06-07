@@ -3,9 +3,12 @@ OpenAI-compatible client for StoryLedger.
 Covers: OpenAI, Ollama, local OpenAI-compatible APIs.
 """
 
+import logging
 from typing import Optional
 from storyledger.llm.base import BaseLLMClient, LLMResponse
 from storyledger.config import ModelInstance
+
+logger = logging.getLogger(__name__)
 
 
 class OpenAIClient(BaseLLMClient):
@@ -20,19 +23,21 @@ class OpenAIClient(BaseLLMClient):
         except ImportError:
             raise ImportError("openai package not installed. Run: pip install openai")
 
-        self._name = name
+        self._name = config.provider or name
         self._model = config.model
         self._max_tokens = config.max_tokens
+        self._temperature = config.temperature
+        self._json_mode = config.json_mode
 
         kwargs = {}
         api_key = config.api_key
         if api_key:
             kwargs["api_key"] = api_key
-        elif name == "ollama":
+        elif self._name == "ollama":
             kwargs["api_key"] = "ollama"   # Ollama doesn't require a real key
         else:
             raise ValueError(
-                f"API key not found for provider '{name}'. "
+                f"API key not found for provider '{self._name}'. "
                 f"Set the environment variable: {config.api_key_env}"
             )
 
@@ -51,11 +56,27 @@ class OpenAIClient(BaseLLMClient):
             messages.append({"role": "system", "content": system})
         messages.append({"role": "user", "content": prompt})
 
-        response = self._client.chat.completions.create(
-            model=self._model,
-            max_tokens=self._max_tokens,
-            messages=messages,
-        )
+        kwargs = {
+            "model": self._model,
+            "max_tokens": self._max_tokens,
+            "messages": messages,
+        }
+        if self._temperature is not None:
+            kwargs["temperature"] = self._temperature
+        if self._json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+
+        try:
+            response = self._client.chat.completions.create(**kwargs)
+        except Exception:
+            if not self._json_mode:
+                raise
+            logger.warning(
+                "Model %s rejected JSON mode or the endpoint does not support it; retrying without response_format.",
+                self._model,
+            )
+            kwargs.pop("response_format", None)
+            response = self._client.chat.completions.create(**kwargs)
 
         content = response.choices[0].message.content
         usage = response.usage

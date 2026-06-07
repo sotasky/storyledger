@@ -16,9 +16,9 @@ from pathlib import Path
 
 from storyledger.config import Config
 from storyledger.readers.txt import get_reader
-from storyledger.llm.router import LLMRouter
+from storyledger.llm.router import LLMRouter, graceful_stop_requested
 from storyledger.pipeline.chunker import Chunker
-from storyledger.pipeline.state_manager import StateManager
+from storyledger.pipeline.state_manager import StateManager, progress_dir_for_input
 from storyledger.pipeline.summarizer import Summarizer
 from storyledger.pipeline.exporter import Exporter
 
@@ -55,7 +55,9 @@ def run(config: Config):
     logger.info(f"Total chunks: {len(chunks)}")
 
     # ── 3. Init state, LLM, summarizer ───────────────────────────────────────
-    state = StateManager(config.progress.dir)
+    progress_dir = progress_dir_for_input(config.progress.dir, config.input.file)
+    logger.info(f"Progress dir: {progress_dir}")
+    state = StateManager(str(progress_dir))
     state.set_total_chunks(len(chunks))
 
     router = LLMRouter(config.llm)
@@ -69,6 +71,9 @@ def run(config: Config):
         f"Processing {len(chunks)} chunks in {total_batches} batches "
         f"(batch_size={batch_size})"
     )
+    if not config.story_state.enabled:
+        logger.info("Story State delta updates disabled by config.")
+    blocked_state_delta_at = None
 
     for batch_idx in range(total_batches):
         start = batch_idx * batch_size
@@ -86,17 +91,61 @@ def run(config: Config):
         # is_chunk_done() checked inside summarize_chunk; already-done chunks load from cache
         for chunk in batch_chunks:
             summarizer.summarize_chunk(chunk)
+            if graceful_stop_requested():
+                logger.info(
+                    "Graceful stop: current chunk was saved. Exiting before "
+                    "starting another LLM request."
+                )
+                return
 
         # 4b. Merge chunk summaries → batch summary
         # is_batch_summary_done() checked inside summarize_batch; loads from cache if done
         chunk_indices = [c.index for c in batch_chunks]
         batch_summary = summarizer.summarize_batch(batch_idx, chunk_indices)
+        if state.has_parse_error(batch_summary):
+            logger.error(
+                f"Batch {batch_idx + 1}/{total_batches} has invalid JSON output; "
+                "saved error record, left it unmarked, continuing."
+            )
+            if graceful_stop_requested():
+                logger.info(
+                    "Graceful stop: current batch error record was saved. Exiting."
+                )
+                return
+            continue
         state.mark_batch_summary_done(batch_idx)
+        if graceful_stop_requested():
+            logger.info(
+                "Graceful stop: current batch summary was saved and marked done. "
+                "Exiting before starting another LLM request."
+            )
+            return
 
-        # 4c. Story State update is intentionally disabled.
-        # Re-enable with:
-        # if not state.is_state_update_done(batch_idx):
-        #     summarizer.update_story_state(batch_summary, batch_index=batch_idx)
+        # 4c. Update global Story State with deterministic delta merge if enabled.
+        if config.story_state.enabled and not state.is_state_update_done(batch_idx):
+            if blocked_state_delta_at is not None:
+                logger.error(
+                    "Story State delta %s skipped: delta %s failed earlier. "
+                    "Chunk and batch summaries can continue, but Story State "
+                    "delta updates must be rerun from the failed delta.",
+                    batch_idx,
+                    blocked_state_delta_at,
+                )
+            else:
+                summarizer.update_story_state(batch_summary, batch_index=batch_idx)
+                if graceful_stop_requested():
+                    logger.info(
+                        "Graceful stop: current Story State update was saved. Exiting."
+                    )
+                    return
+                if not state.is_state_update_done(batch_idx):
+                    blocked_state_delta_at = batch_idx
+                    logger.error(
+                        "Story State delta %s failed and was not marked done. "
+                        "Later Story State delta LLM requests will be skipped in "
+                        "this run; rerun after adjusting the failure.",
+                        batch_idx,
+                    )
 
         logger.info(f"Batch {batch_idx + 1}/{total_batches} complete.")
 
@@ -150,7 +199,7 @@ def main():
     # Reset progress
     if args.reset:
         import shutil
-        progress_dir = Path(config.progress.dir)
+        progress_dir = progress_dir_for_input(config.progress.dir, config.input.file)
         if progress_dir.exists():
             shutil.rmtree(progress_dir)
             logger.info(f"Progress cleared: {progress_dir}")

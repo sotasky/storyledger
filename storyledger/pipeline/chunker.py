@@ -37,9 +37,10 @@ def _estimate_tokens(text: str) -> int:
     return max(1, len(text) // 2)
 
 
-def _split_by_tokens(text: str, max_tokens: int) -> list[str]:
+def _split_by_tokens(text: str, max_tokens: int, overlap_tokens: int = 0) -> list[str]:
     """Split text into segments with at most max_tokens each."""
     chars_per_chunk = max_tokens * 2  # using ~2 chars/token estimate
+    overlap_chars = max(0, overlap_tokens * 2)
     chunks = []
     start = 0
     while start < len(text):
@@ -49,8 +50,13 @@ def _split_by_tokens(text: str, max_tokens: int) -> list[str]:
             boundary = text.rfind("\n", start, end)
             if boundary > start:
                 end = boundary + 1
-        chunks.append(text[start:end].strip())
-        start = end
+        chunk_text = text[start:end].strip()
+        if chunk_text:
+            chunks.append(chunk_text)
+        if end >= len(text):
+            break
+        next_start = end - overlap_chars
+        start = next_start if next_start > start else end
     return [c for c in chunks if c]
 
 
@@ -109,7 +115,11 @@ class Chunker:
         chunks = []
         chunk_idx = 0
         for chap_idx, (title, text) in enumerate(chapters):
-            segments = _split_by_tokens(text, self._config.chunk_tokens)
+            segments = _split_by_tokens(
+                text,
+                self._config.chunk_tokens,
+                self._config.overlap_tokens,
+            )
             for seg in segments:
                 token_count = _estimate_tokens(seg)
                 chunks.append(Chunk(
@@ -124,7 +134,11 @@ class Chunker:
 
     def _chunks_from_full_text(self, text: str) -> list[Chunk]:
         """Fallback: split full text purely by token count."""
-        segments = _split_by_tokens(text, self._config.chunk_tokens)
+        segments = _split_by_tokens(
+            text,
+            self._config.chunk_tokens,
+            self._config.overlap_tokens,
+        )
         return [
             Chunk(
                 index=i,
