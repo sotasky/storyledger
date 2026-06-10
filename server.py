@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 """
 StoryLedger Dashboard Server.
 
 Serves dashboard.html and exposes one isolated progress directory as JSON APIs.
-
-Usage:
-    python server.py --input story_storage/novel.txt
-    python server.py --progress .progress/novel/txt
-    python server.py --progress .progress    # selects the latest nested run
 """
 
 import argparse
@@ -17,9 +14,11 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, urlparse
 
-from storyledger.pipeline.state_manager import progress_dir_for_input
+from storyledger.config import Config
+from storyledger.pipeline.state_manager import StateManager, progress_dir_for_input
 
 DEFAULT_PORT = 27788
+DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PROGRESS_DIR = ".progress"
 DASHBOARD_FILE = Path(__file__).parent / "dashboard.html"
 NO_SELECTED_RUN = "__no_input_selected__"
@@ -61,27 +60,99 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif path == "/api/runs":
             self._json(self._list_runs())
         elif path == "/api/progress":
-            progress_dir = self._progress_dir_from_query(query)
-            self._json(self._get_progress(progress_dir))
+            self._json(self._get_progress(self._progress_dir_from_query(query)))
         elif path == "/api/story_state":
-            progress_dir = self._progress_dir_from_query(query)
-            self._json(self._get_story_state(progress_dir))
+            self._json(self._get_story_state(self._progress_dir_from_query(query)))
         elif path == "/api/chunks":
-            progress_dir = self._progress_dir_from_query(query)
-            self._json(self._list_chunks(progress_dir))
+            self._json(self._list_chunks(self._progress_dir_from_query(query)))
         elif path == "/api/chunk":
-            progress_dir = self._progress_dir_from_query(query)
             idx = query.get("idx", [None])[0]
-            self._json(self._get_chunk(progress_dir, idx))
+            self._json(self._get_chunk(self._progress_dir_from_query(query), idx))
         elif path == "/api/batches":
-            progress_dir = self._progress_dir_from_query(query)
-            self._json(self._list_batches(progress_dir))
+            self._json(self._list_batches(self._progress_dir_from_query(query)))
         elif path == "/api/batch":
-            progress_dir = self._progress_dir_from_query(query)
             idx = query.get("idx", [None])[0]
-            self._json(self._get_batch(progress_dir, idx))
+            self._json(self._get_batch(self._progress_dir_from_query(query), idx))
+        elif path == "/api/deltas":
+            self._json(self._list_deltas(self._progress_dir_from_query(query)))
+        elif path == "/api/delta":
+            idx = query.get("idx", [None])[0]
+            self._json(self._get_delta(self._progress_dir_from_query(query), idx))
         else:
             self._not_found()
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._send_common_headers()
+        self.end_headers()
+
+    @staticmethod
+    def _chunking_settings() -> tuple[int, int]:
+        try:
+            config = Config("config.yaml")
+            batch_size = int(getattr(config.chunking, "batch_size", 5) or 5)
+            state_size = int(getattr(config.chunking, "state_update_batch_size", 5) or 5)
+            return max(1, batch_size), max(1, state_size)
+        except Exception:
+            return 5, 5
+
+    @classmethod
+    def _build_progress_maps(cls, progress_dir: Path) -> tuple[dict[int, int], dict[int, int]]:
+        chunk_batch_map: dict[int, int] = {}
+        batch_state_update_map: dict[int, int] = {}
+
+        for path in sorted(progress_dir.glob("batches/batch_*.json")):
+            try:
+                data = cls._read_json(path)
+            except Exception:
+                continue
+            batch_index = data.get("batch_index")
+            if not isinstance(batch_index, int):
+                batch_index = cls._index_from_filename(path)
+            if batch_index is None:
+                continue
+            for chunk_index in cls._indices_from_range(data.get("chunk_range")):
+                chunk_batch_map[chunk_index] = batch_index
+
+        for path in sorted(progress_dir.glob("state_deltas/delta_*.json")):
+            try:
+                data = cls._read_json(path)
+            except Exception:
+                continue
+            state_update_index = data.get("state_update_index")
+            if not isinstance(state_update_index, int):
+                state_update_index = cls._index_from_filename(path)
+            if state_update_index is None:
+                continue
+            for batch_index in cls._indices_from_range(data.get("batch_range")):
+                batch_state_update_map[batch_index] = state_update_index
+
+        return chunk_batch_map, batch_state_update_map
+
+    @staticmethod
+    def _indices_from_range(value: object) -> list[int]:
+        if not isinstance(value, dict):
+            return []
+        start = value.get("start")
+        end = value.get("end")
+        if not isinstance(start, int) or not isinstance(end, int) or end < start:
+            return []
+        return list(range(start, end + 1))
+
+    @classmethod
+    def _json_file_indices(cls, paths: list[Path], index_field: str) -> set[int]:
+        indices: set[int] = set()
+        for path in paths:
+            try:
+                data = cls._read_json(path)
+            except Exception:
+                data = {}
+            index = data.get(index_field)
+            if not isinstance(index, int):
+                index = cls._index_from_filename(path)
+            if index is not None:
+                indices.add(index)
+        return indices
 
     def _progress_dir_from_query(self, query: dict) -> Path:
         run = query.get("run", [None])[0]
@@ -165,13 +236,56 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return {"error": "No checkpoint found", "exists": False}
 
         cp = self._read_json(cp_path)
+        batch_size, state_update_batch_size = self._chunking_settings()
+        total_chunks = cp.get("total_chunks", 0)
         chunk_files = sorted(progress_dir.glob("chunks/chunk_*.json"))
         batch_files = sorted(progress_dir.glob("batches/batch_*.json"))
         delta_files = sorted(progress_dir.glob("state_deltas/delta_*.json"))
+        _, batch_state_update_map = self._build_progress_maps(progress_dir)
+        processed_chunks = cp.get("processed_chunks", [])
+        processed_batch_summaries = cp.get("processed_batch_summaries", [])
+        processed_state_updates = cp.get("processed_state_updates", [])
+        batch_indices = set(processed_batch_summaries) | self._json_file_indices(
+            batch_files,
+            "batch_index",
+        )
+        state_update_indices = set(processed_state_updates) | self._json_file_indices(
+            delta_files,
+            "state_update_index",
+        )
+        remaining_chunks = max(0, total_chunks - len(processed_chunks))
+        estimated_future_batches = (
+            (remaining_chunks + batch_size - 1) // batch_size if remaining_chunks else 0
+        )
+        merged_batch_indices = {
+            batch_index
+            for batch_index, state_update_index in batch_state_update_map.items()
+            if state_update_index in set(processed_state_updates)
+        }
+        pending_state_batches = [
+            index
+            for index in processed_batch_summaries
+            if index not in merged_batch_indices
+        ]
+        estimated_future_state_updates = (
+            (
+                len(pending_state_batches)
+                + estimated_future_batches
+                + state_update_batch_size
+                - 1
+            ) // state_update_batch_size
+            if pending_state_batches or estimated_future_batches
+            else 0
+        )
+        total_batches = len(batch_indices) + estimated_future_batches
+        total_state_updates = len(state_update_indices) + estimated_future_state_updates
         batch_parse_errors = self._parse_error_indices(batch_files, "batch_index")
-        state_delta_parse_errors = self._parse_error_indices(delta_files, "batch_index")
-        processed_state_updates = sorted(cp.get("processed_state_updates", []))
-        state_update_gap = self._first_gap_before_later_done(processed_state_updates)
+        state_delta_parse_errors = self._parse_error_indices(
+            delta_files,
+            "state_update_index",
+        )
+        processed_state_update_indices = sorted(processed_state_updates)
+        state_update_gap = self._first_gap_before_later_done(processed_state_update_indices)
         blocked_candidates = batch_parse_errors + state_delta_parse_errors
         if state_update_gap is not None:
             blocked_candidates.append(state_update_gap)
@@ -180,19 +294,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return {
             "exists": True,
             "progress_dir": str(progress_dir),
-            "total_chunks": cp.get("total_chunks", 0),
-            "done_chunks": len(cp.get("processed_chunks", [])),
-            "done_batch_summaries": len(cp.get("processed_batch_summaries", [])),
-            "done_state_updates": len(cp.get("processed_state_updates", [])),
+            "total_chunks": total_chunks,
+            "batch_size": batch_size,
+            "state_update_batch_size": state_update_batch_size,
+            "total_batches": total_batches,
+            "total_state_updates": total_state_updates,
+            "done_chunks": len(processed_chunks),
+            "done_batch_summaries": len(processed_batch_summaries),
+            "done_state_updates": len(processed_state_updates),
             "chunk_files": len(chunk_files),
             "batch_files": len(batch_files),
             "state_delta_files": len(delta_files),
-            "processed_chunks": cp.get("processed_chunks", []),
-            "processed_batch_summaries": cp.get("processed_batch_summaries", []),
-            "processed_state_updates": cp.get("processed_state_updates", []),
-            "batch_parse_errors": batch_parse_errors,
-            "state_delta_parse_errors": state_delta_parse_errors,
-            "state_update_gap": state_update_gap,
             "state_update_blocked_at": state_update_blocked_at,
         }
 
@@ -200,21 +312,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
         path = progress_dir / "story_state.json"
         if not path.exists():
             return {"error": "story_state.json not found"}
-        return self._read_json(path)
+        return StateManager._normalize_story_state(self._read_json(path))
 
     def _list_chunks(self, progress_dir: Path) -> list:
+        cp_path = progress_dir / "checkpoint.json"
+        if not cp_path.exists():
+            return []
+        cp = self._read_json(cp_path)
+        chunk_batch_map, batch_state_update_map = self._build_progress_maps(progress_dir)
+        done_chunks = set(cp.get("processed_chunks", []))
+        done_batches = set(cp.get("processed_batch_summaries", []))
+        done_states = set(cp.get("processed_state_updates", []))
+        total_chunks = cp.get("total_chunks", 0)
         result = []
-        for path in sorted(progress_dir.glob("chunks/chunk_*.json")):
-            data = self._read_json(path)
+        for index in range(total_chunks):
+            batch_index = chunk_batch_map.get(index)
+            state_update_index = (
+                batch_state_update_map.get(batch_index)
+                if batch_index is not None
+                else None
+            )
             result.append({
-                "index": data.get("chunk_index", "?"),
-                "schema_version": data.get("schema_version"),
-                "chapter": data.get("chapter_hint", ""),
-                "plot_count": len(data.get("plot_points", [])),
-                "event_count": len(data.get("events", [])),
-                "char_count": len(data.get("characters", [])),
-                "entity_count": len(data.get("entities", [])),
-                "file": path.name,
+                "index": index,
+                "batch_index": batch_index,
+                "state_update_index": state_update_index,
+                "done": index in done_chunks,
+                "batch_done": batch_index in done_batches if batch_index is not None else False,
+                "state_done": state_update_index in done_states if state_update_index is not None else False,
             })
         return result
 
@@ -223,34 +347,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return {"error": "idx required"}
         path = progress_dir / "chunks" / f"chunk_{int(idx):05d}.json"
         if not path.exists():
-            return {"error": f"chunk {idx} not found"}
+            return {
+                "error": (
+                    f"chunk {idx} has no per-chunk summary in the current pipeline"
+                )
+            }
         return self._read_json(path)
 
     def _list_batches(self, progress_dir: Path) -> list:
         result = []
         cp_path = progress_dir / "checkpoint.json"
         cp = self._read_json(cp_path) if cp_path.exists() else {}
+        _, batch_state_update_map = self._build_progress_maps(progress_dir)
         done_state_updates = set(cp.get("processed_state_updates", []))
         for path in sorted(progress_dir.glob("batches/batch_*.json")):
             data = self._read_json(path)
-            plot_core = data.get("plot_core", [])
-            preview = "；".join(
-                item.get("summary", "")
-                for item in plot_core
-                if isinstance(item, dict)
+            preview = str(data.get("summary") or "").strip()
+            batch_index = data.get("batch_index", "?")
+            state_update_index = (
+                batch_state_update_map.get(batch_index)
+                if isinstance(batch_index, int)
+                else None
             )
-            state_changes = data.get("state_changes", {}) or {}
+            discarded_filler = data.get("discarded_filler", "")
             result.append({
-                "index": data.get("batch_index", "?"),
+                "index": batch_index,
+                "state_update_index": state_update_index,
                 "schema_version": data.get("schema_version"),
-                "plot_core_preview": preview,
+                "summary_preview": preview,
+                "discarded_filler": discarded_filler,
+                "model_id": self._llm_model_id(data),
                 "event_count": len(data.get("key_events", [])),
-                "char_count": len(state_changes.get("characters", [])),
-                "relation_count": len(state_changes.get("relations", [])),
-                "faction_count": len(state_changes.get("factions", [])),
+                "char_count": len(data.get("character_state_changes", [])),
                 "parse_error": bool(data.get("_parse_error")),
                 "parse_error_message": data.get("_parse_error_message", ""),
-                "state_update_done": data.get("batch_index") in done_state_updates,
+                "state_update_done": state_update_index in done_state_updates,
                 "file": path.name,
             })
         return result
@@ -263,12 +394,50 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return {"error": f"batch {idx} not found"}
         return self._read_json(path)
 
+    def _list_deltas(self, progress_dir: Path) -> list:
+        result = []
+        cp_path = progress_dir / "checkpoint.json"
+        cp = self._read_json(cp_path) if cp_path.exists() else {}
+        done_state_updates = set(cp.get("processed_state_updates", []))
+        for path in sorted(progress_dir.glob("state_deltas/delta_*.json")):
+            data = self._read_json(path)
+            state_update_index = data.get("state_update_index")
+            if not isinstance(state_update_index, int):
+                state_update_index = self._index_from_filename(path)
+            batch_range = data.get("batch_range", {})
+            preview = str(data.get("main_plot_append") or "").strip()
+            result.append({
+                "index": state_update_index,
+                "batch_range": batch_range,
+                "main_plot_preview": preview,
+                "model_id": self._llm_model_id(data),
+                "timeline_count": len(data.get("timeline_append", [])),
+                "character_count": len(data.get("upsert_characters", {}) or {}),
+                "open_thread_count": len(data.get("foreshadowing_open_append", [])),
+                "resolve_thread_count": len(data.get("foreshadowing_resolve", [])),
+                "parse_error": bool(data.get("_parse_error")),
+                "parse_error_message": data.get("_parse_error_message", ""),
+                "state_update_done": state_update_index in done_state_updates
+                if state_update_index is not None
+                else False,
+                "file": path.name,
+            })
+        return result
+
+    def _get_delta(self, progress_dir: Path, idx) -> dict:
+        if idx is None:
+            return {"error": "idx required"}
+        path = progress_dir / "state_deltas" / f"delta_{int(idx):04d}.json"
+        if not path.exists():
+            return {"error": f"delta {idx} not found"}
+        return self._read_json(path)
+
     def _json(self, data):
         body = json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self._send_common_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -280,17 +449,36 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        self._send_common_headers()
         self.end_headers()
         self.wfile.write(body)
 
     def _not_found(self):
         self.send_response(404)
+        self._send_common_headers()
         self.end_headers()
+
+    def _send_common_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
 
     @staticmethod
     def _read_json(path: Path) -> dict:
         with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
+
+    @staticmethod
+    def _llm_model_id(data: dict) -> str:
+        llm = data.get("_llm", {})
+        if not isinstance(llm, dict):
+            return ""
+        model_id = str(llm.get("model_id") or "").strip()
+        if model_id:
+            return model_id
+        provider = str(llm.get("provider") or "").strip()
+        model = str(llm.get("model") or "").strip()
+        return f"{provider}/{model}" if provider and model else model
 
     @classmethod
     def _parse_error_indices(cls, paths: list, index_field: str) -> list:
@@ -316,9 +504,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if not done_indices:
             return None
         done = set(done_indices)
-        for i in range(max(done_indices) + 1):
-            if i not in done:
-                return i
+        for index in range(max(done_indices) + 1):
+            if index not in done:
+                return index
         return None
 
     @staticmethod
@@ -331,6 +519,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description="StoryLedger Dashboard Server")
+    parser.add_argument("--host", default=DEFAULT_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--progress", default=DEFAULT_PROGRESS_DIR)
     parser.add_argument("--input", default=None)
@@ -343,8 +532,10 @@ def main():
     DashboardHandler.progress_root = Path(args.progress).resolve()
     DashboardHandler.progress_dir = progress_dir
 
-    server = HTTPServer(("localhost", args.port), DashboardHandler)
-    print(f"StoryLedger Dashboard -> http://localhost:{args.port}")
+    server = HTTPServer((args.host, args.port), DashboardHandler)
+    public_host = "localhost" if args.host in ("", "0.0.0.0", "::") else args.host
+    print(f"StoryLedger Dashboard -> http://{public_host}:{args.port}")
+    print(f"Bind address          -> {args.host}:{args.port}")
     print(f"Progress dir          -> {progress_dir}")
     print("Press Ctrl+C to stop.")
 
