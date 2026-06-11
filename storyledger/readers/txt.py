@@ -3,8 +3,12 @@ Plain text (.txt) reader for StoryLedger.
 """
 
 import os
+import logging
+import time
 from pathlib import Path
 from storyledger.readers.base import BaseReader, RawText
+
+logger = logging.getLogger(__name__)
 
 
 class TxtReader(BaseReader):
@@ -21,8 +25,25 @@ class TxtReader(BaseReader):
         if not os.path.exists(path):
             raise FileNotFoundError(f"Novel file not found: {path}")
 
-        with open(path, "r", encoding=encoding, errors="replace") as f:
-            content = f.read()
+        start = time.perf_counter()
+        logger.debug("Disk read start | path=%s encoding=%s", path, encoding)
+        try:
+            with open(path, "r", encoding=encoding, errors="replace") as f:
+                content = f.read()
+        except Exception:
+            logger.debug(
+                "Disk read failed | path=%s elapsed=%.3fs",
+                path,
+                time.perf_counter() - start,
+                exc_info=True,
+            )
+            raise
+        logger.debug(
+            "Disk read end | path=%s elapsed=%.3fs chars=%s",
+            path,
+            time.perf_counter() - start,
+            len(content),
+        )
 
         metadata = {
             "filename": os.path.basename(path),

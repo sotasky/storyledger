@@ -93,7 +93,7 @@ class Chunker:
         """
         # Build a combined pattern to find all chapter headings
         combined = re.compile(
-            r"(?m)^(" + "|".join(p.pattern for p in self._patterns) + r")[^\n]*$"
+            r"(" + "|".join(p.pattern for p in self._patterns) + r")"
         )
         matches = list(combined.finditer(text))
         if not matches:
@@ -118,7 +118,7 @@ class Chunker:
             segments = _split_by_tokens(
                 text,
                 self._config.chunk_tokens,
-                self._config.overlap_tokens,
+                self._config.chunk_overlap_tokens,
             )
             for seg in segments:
                 token_count = _estimate_tokens(seg)
@@ -137,7 +137,7 @@ class Chunker:
         segments = _split_by_tokens(
             text,
             self._config.chunk_tokens,
-            self._config.overlap_tokens,
+            self._config.chunk_overlap_tokens,
         )
         return [
             Chunk(

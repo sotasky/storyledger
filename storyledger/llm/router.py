@@ -47,13 +47,15 @@ class TokenBucketRateLimiter:
         self.rpm = rpm
         self._interval = 60.0 / rpm
         self._last: float = 0.0
+        self._lock = threading.Lock()
 
     def acquire(self):
-        wait = self._interval - (time.monotonic() - self._last)
-        if wait > 0:
-            logger.debug(f"Rate limiter: sleeping {wait:.2f}s (RPM={self.rpm})")
-            time.sleep(wait)
-        self._last = time.monotonic()
+        with self._lock:
+            wait = self._interval - (time.monotonic() - self._last)
+            if wait > 0:
+                logger.debug(f"Rate limiter: sleeping {wait:.2f}s (RPM={self.rpm})")
+                time.sleep(wait)
+            self._last = time.monotonic()
 
 
 # ── Model Registry ────────────────────────────────────────────────────────────
@@ -75,18 +77,54 @@ class ModelRegistry:
 
     def __init__(self):
         self._queue: deque[_ModelEntry] = deque()
+        self._lock = threading.RLock()
 
     def register(self, model: ModelInstance, client: BaseLLMClient):
-        self._queue.append(_ModelEntry(model, client))
+        with self._lock:
+            self._queue.append(_ModelEntry(model, client))
 
     def peek(self) -> Optional[_ModelEntry]:
-        return self._queue[0] if self._queue else None
+        with self._lock:
+            return self._queue[0] if self._queue else None
 
     def pop(self) -> Optional[_ModelEntry]:
-        return self._queue.popleft() if self._queue else None
+        with self._lock:
+            return self._queue.popleft() if self._queue else None
+
+    def attempt_number(self, entry: _ModelEntry) -> int:
+        with self._lock:
+            return entry.fail_count + 1
+
+    def reset_fail_count(self, entry: _ModelEntry) -> int:
+        with self._lock:
+            if entry not in self._queue:
+                return 0
+            previous = entry.fail_count
+            entry.fail_count = 0
+            return previous
+
+    def record_failure(
+        self,
+        entry: _ModelEntry,
+        max_attempts: int,
+    ) -> tuple[int, bool, Optional[_ModelEntry]]:
+        with self._lock:
+            if entry not in self._queue:
+                next_entry = self._queue[0] if self._queue else None
+                return max(1, entry.fail_count), False, next_entry
+
+            entry.fail_count += 1
+            fail_count = entry.fail_count
+            deregistered = False
+            if fail_count >= max_attempts and self._queue and self._queue[0] is entry:
+                self._queue.popleft()
+                deregistered = True
+            next_entry = self._queue[0] if self._queue else None
+            return fail_count, deregistered, next_entry
 
     def __len__(self):
-        return len(self._queue)
+        with self._lock:
+            return len(self._queue)
 
 
 # ── Client Factory ────────────────────────────────────────────────────────────
@@ -101,13 +139,8 @@ def build_client_for_model(model: ModelInstance) -> BaseLLMClient:
         return ClaudeClient(model)
     elif p == "gemini":
         return GeminiClient(model)
-    elif p in ("openai", "deepseek", "nvidia", "ollama", "openai_compatible", "dashscope"):
-        return OpenAIClient(model)
     else:
-        raise ValueError(
-            f"Unknown provider '{p}' in model id '{model.id}'. "
-            f"Supported: claude, openai, deepseek, nvidia, gemini, ollama, openai_compatible"
-        )
+        return OpenAIClient(model)
 
 
 # ── LLM Router ────────────────────────────────────────────────────────────────
@@ -261,18 +294,20 @@ class LLMRouter:
                     "after repeated failures. Check your API keys and model availability."
                 )
 
+            request_start: Optional[float] = None
             try:
                 if self._rate_limiter:
                     self._rate_limiter.acquire()
 
-                logger.info(
+                attempt_number = registry.attempt_number(entry)
+                logger.error(
                     "LLM request | route=%s context=%s provider=%s model=%s attempt=%s/%s "
                     "max_tokens=%s temperature=%s json_mode=%s prompt_chars=%s system_chars=%s",
                     route_name,
                     context or "-",
                     entry.model.provider,
                     entry.model.model,
-                    entry.fail_count + 1,
+                    attempt_number,
                     retry_cfg.max_attempts,
                     entry.model.max_tokens,
                     entry.model.temperature,
@@ -280,15 +315,33 @@ class LLMRouter:
                     len(prompt or ""),
                     len(system or ""),
                 )
+                request_start = time.perf_counter()
+                logger.debug(
+                    "External access start | route=%s context=%s provider=%s model=%s",
+                    route_name,
+                    context or "-",
+                    entry.model.provider,
+                    entry.model.model,
+                )
                 response = _complete_interruptibly(
                     entry.client,
                     prompt,
                     system,
                     context=context,
                 )
+                elapsed = time.perf_counter() - request_start
+                logger.debug(
+                    "External access end | route=%s context=%s provider=%s model=%s elapsed=%.3fs",
+                    route_name,
+                    context or "-",
+                    entry.model.provider,
+                    entry.model.model,
+                    elapsed,
+                )
+                response.model_id = entry.model.id
                 logger.info(
                     "LLM response | route=%s context=%s provider=%s model=%s "
-                    "prompt_tokens=%s completion_tokens=%s response_chars=%s",
+                    "prompt_tokens=%s completion_tokens=%s response_chars=%s elapsed=%.3fs",
                     route_name,
                     context or "-",
                     response.provider,
@@ -296,42 +349,63 @@ class LLMRouter:
                     response.prompt_tokens,
                     response.completion_tokens,
                     len(response.content or ""),
+                    elapsed,
                 )
 
                 # Success: reset fail counter, keep at head
-                if entry.fail_count > 0:
-                    logger.info(f"Model {entry.model.id} recovered after {entry.fail_count} failure(s).")
-                entry.fail_count = 0
+                previous_failures = registry.reset_fail_count(entry)
+                if previous_failures > 0:
+                    logger.info(f"Model {entry.model.id} recovered after {previous_failures} failure(s).")
                 return response
 
             except Exception as e:
-                entry.fail_count += 1
-                backoff = retry_cfg.backoff_seconds * (2 ** (entry.fail_count - 1))
+                if request_start is not None:
+                    logger.debug(
+                        "External access failed | route=%s context=%s provider=%s model=%s elapsed=%.3fs",
+                        route_name,
+                        context or "-",
+                        entry.model.provider,
+                        entry.model.model,
+                        time.perf_counter() - request_start,
+                        exc_info=True,
+                    )
+                fail_count, deregistered, next_entry = registry.record_failure(
+                    entry,
+                    retry_cfg.max_attempts,
+                )
+                backoff = retry_cfg.backoff_seconds * (2 ** (fail_count - 1))
 
-                if entry.fail_count >= retry_cfg.max_attempts:
+                if fail_count >= retry_cfg.max_attempts and deregistered:
                     logger.warning(
                         f"LLM failed | route={route_name} context={context or '-'} "
                         f"model={entry.model.id} "
-                        f"failures={entry.fail_count}: {e} "
+                        f"failures={fail_count}: {e} "
                         f"— deregistering, switching to next model."
                     )
-                    registry.pop()
-                    if len(registry) == 0:
+                    if next_entry is None:
                         raise RuntimeError(
                             f"All models exhausted for route '{route_name}'. "
                             f"Last error on {entry.model.id}: {e}"
                         )
-                    next_entry = registry.peek()
                     logger.info(
                         "Now using model for route %s: %s",
                         route_name,
                         next_entry.model.id,
                     )
+                elif fail_count >= retry_cfg.max_attempts:
+                    logger.info(
+                        "LLM failed | route=%s context=%s model=%s failures=%s; "
+                        "model was already switched by another request.",
+                        route_name,
+                        context or "-",
+                        entry.model.id,
+                        fail_count,
+                    )
                 else:
                     logger.warning(
                         f"LLM failed | route={route_name} context={context or '-'} "
                         f"model={entry.model.id} "
-                        f"attempt={entry.fail_count}/{retry_cfg.max_attempts}: {e} "
+                        f"attempt={fail_count}/{retry_cfg.max_attempts}: {e} "
                         f"— retrying in {backoff:.1f}s."
                     )
                     time.sleep(backoff)

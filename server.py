@@ -9,9 +9,10 @@ Serves dashboard.html and exposes one isolated progress directory as JSON APIs.
 
 import argparse
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Optional
+from threading import RLock
+from typing import Callable, Optional
 from urllib.parse import parse_qs, urlparse
 
 from storyledger.config import Config
@@ -43,9 +44,19 @@ def resolve_progress_dir(progress_arg: str, input_file: Optional[str] = None) ->
     return base
 
 
+def _to_int(value: object, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
     progress_root: Path = Path(DEFAULT_PROGRESS_DIR)
     progress_dir: Path = Path(DEFAULT_PROGRESS_DIR)
+    _cache: dict[tuple, tuple[tuple, object]] = {}
+    _cache_lock = RLock()
+    _cache_max_entries = 128
 
     def log_message(self, fmt, *args):
         pass
@@ -64,17 +75,17 @@ class DashboardHandler(BaseHTTPRequestHandler):
         elif path == "/api/story_state":
             self._json(self._get_story_state(self._progress_dir_from_query(query)))
         elif path == "/api/chunks":
-            self._json(self._list_chunks(self._progress_dir_from_query(query)))
+            self._json(self._page_items(self._list_chunks(self._progress_dir_from_query(query)), query))
         elif path == "/api/chunk":
             idx = query.get("idx", [None])[0]
             self._json(self._get_chunk(self._progress_dir_from_query(query), idx))
         elif path == "/api/batches":
-            self._json(self._list_batches(self._progress_dir_from_query(query)))
+            self._json(self._page_items(self._list_batches(self._progress_dir_from_query(query)), query))
         elif path == "/api/batch":
             idx = query.get("idx", [None])[0]
             self._json(self._get_batch(self._progress_dir_from_query(query), idx))
         elif path == "/api/deltas":
-            self._json(self._list_deltas(self._progress_dir_from_query(query)))
+            self._json(self._page_items(self._list_deltas(self._progress_dir_from_query(query)), query))
         elif path == "/api/delta":
             idx = query.get("idx", [None])[0]
             self._json(self._get_delta(self._progress_dir_from_query(query), idx))
@@ -85,6 +96,84 @@ class DashboardHandler(BaseHTTPRequestHandler):
         self.send_response(204)
         self._send_common_headers()
         self.end_headers()
+
+    @classmethod
+    def _cached_value(
+        cls,
+        key: tuple,
+        paths: list[Path],
+        builder: Callable[[], object],
+    ) -> object:
+        signature = cls._file_signature(paths)
+        with cls._cache_lock:
+            cached = cls._cache.get(key)
+            if cached and cached[0] == signature:
+                return cached[1]
+
+        value = builder()
+        with cls._cache_lock:
+            cls._cache[key] = (signature, value)
+            while len(cls._cache) > cls._cache_max_entries:
+                cls._cache.pop(next(iter(cls._cache)))
+        return value
+
+    @staticmethod
+    def _file_signature(paths: list[Path]) -> tuple:
+        tokens = []
+        for path in sorted({Path(p) for p in paths}, key=lambda p: str(p)):
+            try:
+                stat = path.stat()
+                tokens.append((str(path), stat.st_mtime_ns, stat.st_size))
+            except OSError:
+                tokens.append((str(path), None, None))
+        return tuple(tokens)
+
+    @staticmethod
+    def _cache_key(name: str, progress_dir: Path) -> tuple:
+        return name, str(progress_dir.resolve())
+
+    @staticmethod
+    def _progress_paths(
+        progress_dir: Path,
+        *patterns: str,
+        extra_paths: list[Path] | None = None,
+    ) -> list[Path]:
+        paths = [progress_dir / "checkpoint.json"]
+        for pattern in patterns:
+            paths.extend(progress_dir.glob(pattern))
+        if extra_paths:
+            paths.extend(extra_paths)
+        return paths
+
+    @staticmethod
+    def _page_options(query: dict) -> tuple[int | None, int, str]:
+        raw_limit = query.get("limit", [None])[0]
+        raw_offset = query.get("offset", [0])[0]
+        search = str(query.get("q", [""])[0] or "").strip().lower()
+        offset = max(0, _to_int(raw_offset, 0))
+        if raw_limit is None and not search and "offset" not in query:
+            return None, offset, search
+        limit = min(500, max(1, _to_int(raw_limit, 100)))
+        return limit, offset, search
+
+    @classmethod
+    def _page_items(cls, items: list, query: dict) -> object:
+        limit, offset, search = cls._page_options(query)
+        filtered = items
+        if search:
+            filtered = [
+                item for item in items
+                if search in json.dumps(item, ensure_ascii=False).lower()
+            ]
+        if limit is None:
+            return filtered
+        total = len(filtered)
+        return {
+            "items": filtered[offset:offset + limit],
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+        }
 
     @staticmethod
     def _chunking_settings() -> tuple[int, int]:
@@ -173,6 +262,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
     def _list_runs(self) -> dict:
         root = self.progress_root.resolve()
+        paths = list(root.glob("*/*/checkpoint.json"))
+        paths.append(root / "checkpoint.json")
+        return self._cached_value(("runs", str(root)), paths, self._list_runs_uncached)
+
+    def _list_runs_uncached(self) -> dict:
+        root = self.progress_root.resolve()
         checkpoint_paths = sorted(
             root.glob("*/*/checkpoint.json"),
             key=lambda p: p.stat().st_mtime,
@@ -231,6 +326,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
         }
 
     def _get_progress(self, progress_dir: Path) -> dict:
+        paths = self._progress_paths(
+            progress_dir,
+            "chunks/chunk_*.json",
+            "batches/batch_*.json",
+            "state_deltas/delta_*.json",
+            extra_paths=[Path("config.yaml")],
+        )
+        return self._cached_value(
+            self._cache_key("progress", progress_dir),
+            paths,
+            lambda: self._get_progress_uncached(progress_dir),
+        )
+
+    def _get_progress_uncached(self, progress_dir: Path) -> dict:
         cp_path = progress_dir / "checkpoint.json"
         if not cp_path.exists():
             return {"error": "No checkpoint found", "exists": False}
@@ -309,12 +418,31 @@ class DashboardHandler(BaseHTTPRequestHandler):
         }
 
     def _get_story_state(self, progress_dir: Path) -> dict:
+        return self._cached_value(
+            self._cache_key("story_state", progress_dir),
+            [progress_dir / "story_state.json"],
+            lambda: self._get_story_state_uncached(progress_dir),
+        )
+
+    def _get_story_state_uncached(self, progress_dir: Path) -> dict:
         path = progress_dir / "story_state.json"
         if not path.exists():
             return {"error": "story_state.json not found"}
         return StateManager._normalize_story_state(self._read_json(path))
 
     def _list_chunks(self, progress_dir: Path) -> list:
+        paths = self._progress_paths(
+            progress_dir,
+            "batches/batch_*.json",
+            "state_deltas/delta_*.json",
+        )
+        return self._cached_value(
+            self._cache_key("chunks", progress_dir),
+            paths,
+            lambda: self._list_chunks_uncached(progress_dir),
+        )
+
+    def _list_chunks_uncached(self, progress_dir: Path) -> list:
         cp_path = progress_dir / "checkpoint.json"
         if not cp_path.exists():
             return []
@@ -355,6 +483,18 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return self._read_json(path)
 
     def _list_batches(self, progress_dir: Path) -> list:
+        paths = self._progress_paths(
+            progress_dir,
+            "batches/batch_*.json",
+            "state_deltas/delta_*.json",
+        )
+        return self._cached_value(
+            self._cache_key("batches", progress_dir),
+            paths,
+            lambda: self._list_batches_uncached(progress_dir),
+        )
+
+    def _list_batches_uncached(self, progress_dir: Path) -> list:
         result = []
         cp_path = progress_dir / "checkpoint.json"
         cp = self._read_json(cp_path) if cp_path.exists() else {}
@@ -395,6 +535,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
         return self._read_json(path)
 
     def _list_deltas(self, progress_dir: Path) -> list:
+        paths = self._progress_paths(progress_dir, "state_deltas/delta_*.json")
+        return self._cached_value(
+            self._cache_key("deltas", progress_dir),
+            paths,
+            lambda: self._list_deltas_uncached(progress_dir),
+        )
+
+    def _list_deltas_uncached(self, progress_dir: Path) -> list:
         result = []
         cp_path = progress_dir / "checkpoint.json"
         cp = self._read_json(cp_path) if cp_path.exists() else {}
@@ -532,7 +680,7 @@ def main():
     DashboardHandler.progress_root = Path(args.progress).resolve()
     DashboardHandler.progress_dir = progress_dir
 
-    server = HTTPServer((args.host, args.port), DashboardHandler)
+    server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
     public_host = "localhost" if args.host in ("", "0.0.0.0", "::") else args.host
     print(f"StoryLedger Dashboard -> http://{public_host}:{args.port}")
     print(f"Bind address          -> {args.host}:{args.port}")

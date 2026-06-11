@@ -2,9 +2,13 @@
 Anthropic Claude client for StoryLedger.
 """
 
+import logging
+import time
 from typing import Optional
 from storyledger.llm.base import BaseLLMClient, LLMResponse
 from storyledger.config import ModelInstance
+
+logger = logging.getLogger(__name__)
 
 
 class ClaudeClient(BaseLLMClient):
@@ -40,7 +44,31 @@ class ClaudeClient(BaseLLMClient):
         if system:
             kwargs["system"] = system
 
-        response = self._client.messages.create(**kwargs)
+        start = time.perf_counter()
+        logger.debug(
+            "External SDK call start | provider=%s model=%s prompt_chars=%s system_chars=%s",
+            self.provider_name,
+            self._model,
+            len(prompt or ""),
+            len(system or ""),
+        )
+        try:
+            response = self._client.messages.create(**kwargs)
+        except Exception:
+            logger.debug(
+                "External SDK call failed | provider=%s model=%s elapsed=%.3fs",
+                self.provider_name,
+                self._model,
+                time.perf_counter() - start,
+                exc_info=True,
+            )
+            raise
+        logger.debug(
+            "External SDK call end | provider=%s model=%s elapsed=%.3fs",
+            self.provider_name,
+            self._model,
+            time.perf_counter() - start,
+        )
         content = response.content[0].text
 
         return LLMResponse(

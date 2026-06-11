@@ -13,9 +13,13 @@ Responsibilities:
 import json
 import logging
 import re
+import threading
+import time
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Optional
+
+from storyledger.schema import SCHEMA_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -43,21 +47,32 @@ def progress_dir_for_input(progress_root: str, input_file: str) -> Path:
 
 # ── Empty Story State ─────────────────────────────────────────────────────────
 
+def _ensure_dir(path: Path, **kwargs):
+    start = time.perf_counter()
+    logger.debug("Disk mkdir start | path=%s", path)
+    try:
+        path.mkdir(**kwargs)
+    except Exception:
+        logger.debug(
+            "Disk mkdir failed | path=%s elapsed=%.3fs",
+            path,
+            time.perf_counter() - start,
+            exc_info=True,
+        )
+        raise
+    logger.debug(
+        "Disk mkdir end | path=%s elapsed=%.3fs",
+        path,
+        time.perf_counter() - start,
+    )
+
+
 def empty_story_state() -> dict:
     return {
-        "schema_version": 2,
+        "schema_version": SCHEMA_VERSION,
         "main_plot": "",
         "timeline": [],
         "characters": {},
-        "character_relations": [],
-        "factions": {},
-        "entity_aliases": {},
-        "worldbuilding": {
-            "rules": [],
-            "locations": [],
-            "items": [],
-            "other": [],
-        },
         "foreshadowing": {
             "open": [],
             "resolved": [],
@@ -93,14 +108,16 @@ class StateManager:
         self._dir = Path(progress_dir)
         self._chunks_dir = self._dir / "chunks"
         self._batches_dir = self._dir / "batches"
+        self._batch_dry_run_one_dir = self._dir / "batch_dry_run_one"
         self._state_deltas_dir = self._dir / "state_deltas"
         self._checkpoint_path = self._dir / "checkpoint.json"
         self._state_path = self._dir / "story_state.json"
+        self._checkpoint_lock = threading.RLock()
 
-        self._dir.mkdir(parents=True, exist_ok=True)
-        self._chunks_dir.mkdir(exist_ok=True)
-        self._batches_dir.mkdir(exist_ok=True)
-        self._state_deltas_dir.mkdir(exist_ok=True)
+        _ensure_dir(self._dir, parents=True, exist_ok=True)
+        _ensure_dir(self._chunks_dir, exist_ok=True)
+        _ensure_dir(self._batches_dir, exist_ok=True)
+        _ensure_dir(self._state_deltas_dir, exist_ok=True)
 
         self._checkpoint = self._load_checkpoint()
         self._story_state = self._load_story_state()
@@ -125,51 +142,86 @@ class StateManager:
         return ProgressCheckpoint()
 
     def _save_checkpoint(self):
-        self._write_json(self._checkpoint_path, asdict(self._checkpoint))
+        with self._checkpoint_lock:
+            self._write_json(self._checkpoint_path, asdict(self._checkpoint))
 
     def set_total_chunks(self, n: int):
-        self._checkpoint.total_chunks = n
-        self._save_checkpoint()
+        with self._checkpoint_lock:
+            self._checkpoint.total_chunks = n
+            self._save_checkpoint()
 
     def is_chunk_done(self, chunk_index: int) -> bool:
-        return chunk_index in self._checkpoint.processed_chunks
+        with self._checkpoint_lock:
+            return chunk_index in self._checkpoint.processed_chunks
 
     def is_batch_summary_done(self, batch_index: int) -> bool:
-        return batch_index in self._checkpoint.processed_batch_summaries
+        with self._checkpoint_lock:
+            return batch_index in self._checkpoint.processed_batch_summaries
 
     def is_state_update_done(self, batch_index: int) -> bool:
-        return batch_index in self._checkpoint.processed_state_updates
+        with self._checkpoint_lock:
+            return batch_index in self._checkpoint.processed_state_updates
+
+    @property
+    def processed_chunk_indices(self) -> set[int]:
+        with self._checkpoint_lock:
+            return set(self._checkpoint.processed_chunks)
+
+    @property
+    def processed_batch_summary_indices(self) -> set[int]:
+        with self._checkpoint_lock:
+            return set(self._checkpoint.processed_batch_summaries)
+
+    @property
+    def processed_state_update_indices(self) -> set[int]:
+        with self._checkpoint_lock:
+            return set(self._checkpoint.processed_state_updates)
 
     def mark_chunk_done(self, chunk_index: int):
-        if chunk_index not in self._checkpoint.processed_chunks:
-            self._checkpoint.processed_chunks.append(chunk_index)
-            self._save_checkpoint()
+        with self._checkpoint_lock:
+            if chunk_index not in self._checkpoint.processed_chunks:
+                self._checkpoint.processed_chunks.append(chunk_index)
+                self._save_checkpoint()
+
+    def mark_chunks_done(self, chunk_indices: list[int]):
+        with self._checkpoint_lock:
+            changed = False
+            for chunk_index in chunk_indices:
+                if chunk_index not in self._checkpoint.processed_chunks:
+                    self._checkpoint.processed_chunks.append(chunk_index)
+                    changed = True
+            if changed:
+                self._save_checkpoint()
 
     def unmark_chunk_done(self, chunk_index: int):
-        if chunk_index in self._checkpoint.processed_chunks:
-            self._checkpoint.processed_chunks.remove(chunk_index)
-            self._save_checkpoint()
+        with self._checkpoint_lock:
+            if chunk_index in self._checkpoint.processed_chunks:
+                self._checkpoint.processed_chunks.remove(chunk_index)
+                self._save_checkpoint()
 
     def mark_batch_summary_done(self, batch_index: int):
-        if batch_index not in self._checkpoint.processed_batch_summaries:
-            self._checkpoint.processed_batch_summaries.append(batch_index)
-            self._save_checkpoint()
+        with self._checkpoint_lock:
+            if batch_index not in self._checkpoint.processed_batch_summaries:
+                self._checkpoint.processed_batch_summaries.append(batch_index)
+                self._save_checkpoint()
 
     def unmark_batch_summary_done(self, batch_index: int):
-        if batch_index in self._checkpoint.processed_batch_summaries:
-            self._checkpoint.processed_batch_summaries.remove(batch_index)
-            self._save_checkpoint()
+        with self._checkpoint_lock:
+            if batch_index in self._checkpoint.processed_batch_summaries:
+                self._checkpoint.processed_batch_summaries.remove(batch_index)
+                self._save_checkpoint()
 
     def mark_state_update_done(self, batch_index: int):
-        if batch_index not in self._checkpoint.processed_state_updates:
-            self._checkpoint.processed_state_updates.append(batch_index)
-            self._save_checkpoint()
+        with self._checkpoint_lock:
+            if batch_index not in self._checkpoint.processed_state_updates:
+                self._checkpoint.processed_state_updates.append(batch_index)
+                self._save_checkpoint()
 
     # ── Story State ───────────────────────────────────────────────────────────
 
     def _load_story_state(self) -> dict:
         if self._state_path.exists():
-            return self._read_json(self._state_path)
+            return self._normalize_story_state(self._read_json(self._state_path))
         return empty_story_state()
 
     @property
@@ -193,16 +245,84 @@ class StateManager:
         return None
 
     def first_missing_state_update_before(self, batch_index: int) -> Optional[int]:
-        done = set(self._checkpoint.processed_state_updates)
+        with self._checkpoint_lock:
+            done = set(self._checkpoint.processed_state_updates)
         for i in range(batch_index):
             if i not in done:
                 return i
         return None
 
+    def next_batch_index(self) -> int:
+        with self._checkpoint_lock:
+            indices = set(self._checkpoint.processed_batch_summaries)
+        indices.update(
+            index
+            for path in self._batches_dir.glob("batch_*.json")
+            if (index := self._index_from_filename(path)) is not None
+        )
+        return max(indices) + 1 if indices else 0
+
+    def next_state_update_index(self) -> int:
+        with self._checkpoint_lock:
+            indices = set(self._checkpoint.processed_state_updates)
+        indices.update(
+            index
+            for path in self._state_deltas_dir.glob("delta_*.json")
+            if (index := self._index_from_filename(path)) is not None
+        )
+        return max(indices) + 1 if indices else 0
+
+    @staticmethod
+    def _indices_from_range(value: object) -> set[int]:
+        if not isinstance(value, dict):
+            return set()
+        start = value.get("start")
+        end = value.get("end")
+        if not isinstance(start, int) or not isinstance(end, int) or end < start:
+            return set()
+        return set(range(start, end + 1))
+
+    def batch_chunk_indices(self, batch_index: int) -> set[int]:
+        summary = self.load_batch_summary(batch_index)
+        if not isinstance(summary, dict):
+            return set()
+        return self._indices_from_range(summary.get("chunk_range"))
+
+    def state_delta_batch_indices(self, state_update_index: int) -> set[int]:
+        delta = self.load_state_delta(state_update_index)
+        if not isinstance(delta, dict) or self.has_parse_error(delta):
+            return set()
+        return self._indices_from_range(delta.get("batch_range"))
+
+    def merged_batch_indices(self) -> set[int]:
+        merged: set[int] = set()
+        with self._checkpoint_lock:
+            state_update_indices = sorted(self._checkpoint.processed_state_updates)
+        for index in state_update_indices:
+            merged.update(self.state_delta_batch_indices(index))
+        return merged
+
+    def pending_batch_indices_for_state_update(self) -> list[int]:
+        merged = self.merged_batch_indices()
+        with self._checkpoint_lock:
+            processed_batch_summaries = set(self._checkpoint.processed_batch_summaries)
+
+        next_index = 0
+        while next_index in merged:
+            next_index += 1
+
+        pending = []
+        while (
+            next_index in processed_batch_summaries
+            and next_index not in merged
+        ):
+            pending.append(next_index)
+            next_index += 1
+        return pending
+
     def build_story_state_context(self, batch_summary: dict) -> dict:
         state = self._story_state or empty_story_state()
         related = self._extract_batch_entities(batch_summary)
-        related = self._expand_related_entities(related, state.get("entity_aliases", {}))
 
         recent_timeline = self._recent_items(state.get("timeline", []), limit=30)
         relevant_timeline = self._filter_items_by_entities(
@@ -212,14 +332,14 @@ class StateManager:
         )
 
         context = {
-            "schema_version": state.get("schema_version", 2),
+            "schema_version": state.get("schema_version", SCHEMA_VERSION),
             "context_kind": "bounded_story_state_context",
             "batch_index": batch_summary.get("batch_index") if isinstance(batch_summary, dict) else None,
+            "state_update_index": batch_summary.get("state_update_index") if isinstance(batch_summary, dict) else None,
+            "batch_range": batch_summary.get("batch_range") if isinstance(batch_summary, dict) else None,
             "global_brief": self._tail_text(state.get("main_plot", ""), 4000),
             "recent_timeline": self._dedupe_items(relevant_timeline + recent_timeline),
             "relevant_characters": self._relevant_characters(state, related),
-            "relevant_relations": self._relevant_relations(state, related),
-            "relevant_factions": self._relevant_factions(state, related),
             "active_foreshadowing": self._recent_items(
                 state.get("foreshadowing", {}).get("open", [])
                 if isinstance(state.get("foreshadowing"), dict)
@@ -232,8 +352,6 @@ class StateManager:
                 else [],
                 limit=20,
             ),
-            "entity_aliases": self._relevant_aliases(state, related),
-            "worldbuilding_brief": self._worldbuilding_brief(state, related),
             "recent_filler_log": self._recent_items(state.get("filler_log", []), limit=20),
             "context_stats": {
                 "related_entity_count": len(related),
@@ -248,30 +366,17 @@ class StateManager:
         return context
 
     def apply_story_state_delta(self, delta: dict) -> dict:
-        state = self._story_state or empty_story_state()
-        state.setdefault("schema_version", 2)
+        state = self._normalize_story_state(self._story_state or empty_story_state())
+        state.setdefault("schema_version", SCHEMA_VERSION)
         state.setdefault("main_plot", "")
         state.setdefault("timeline", [])
         state.setdefault("characters", {})
-        state.setdefault("character_relations", [])
-        state.setdefault("factions", {})
-        state.setdefault("entity_aliases", {})
-        state.setdefault("worldbuilding", {
-            "rules": [],
-            "locations": [],
-            "items": [],
-            "other": [],
-        })
         state.setdefault("foreshadowing", {"open": [], "resolved": []})
         state.setdefault("filler_log", [])
 
-        self._merge_entity_aliases(state, delta.get("entity_aliases_upsert", {}))
         self._append_main_plot(state, delta.get("main_plot_append", ""))
         self._append_unique_items(state["timeline"], delta.get("timeline_append", []))
         self._upsert_characters(state, delta.get("upsert_characters", {}))
-        self._upsert_relations(state, delta.get("upsert_character_relations", []))
-        self._upsert_factions(state, delta.get("upsert_factions", {}))
-        self._append_worldbuilding(state, delta.get("worldbuilding_append", {}))
         self._append_unique_items(
             state["foreshadowing"].setdefault("open", []),
             delta.get("foreshadowing_open_append", []),
@@ -281,6 +386,49 @@ class StateManager:
 
         self.update_story_state(state)
         return state
+
+    @classmethod
+    def _normalize_story_state(cls, state: dict) -> dict:
+        if not isinstance(state, dict):
+            return empty_story_state()
+
+        foreshadowing = state.get("foreshadowing", {})
+        if not isinstance(foreshadowing, dict):
+            foreshadowing = {}
+
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "main_plot": str(state.get("main_plot") or ""),
+            "timeline": state.get("timeline", []) if isinstance(state.get("timeline"), list) else [],
+            "characters": cls._normalize_characters(state.get("characters", {})),
+            "foreshadowing": {
+                "open": foreshadowing.get("open", [])
+                if isinstance(foreshadowing.get("open", []), list)
+                else [],
+                "resolved": foreshadowing.get("resolved", [])
+                if isinstance(foreshadowing.get("resolved", []), list)
+                else [],
+            },
+            "filler_log": state.get("filler_log", [])
+            if isinstance(state.get("filler_log"), list)
+            else [],
+        }
+
+    @staticmethod
+    def _normalize_characters(value: object) -> dict:
+        if not isinstance(value, dict):
+            return {}
+        result = {}
+        for name, info in value.items():
+            name = str(name).strip()
+            if not name:
+                continue
+            info = info if isinstance(info, dict) else {}
+            result[name] = {
+                "status": str(info.get("status") or "").strip(),
+                "development": str(info.get("development") or "").strip(),
+            }
+        return result
 
     @staticmethod
     def has_parse_error(summary: Optional[dict]) -> bool:
@@ -337,65 +485,22 @@ class StateManager:
 
         related: set[str] = set()
 
+        for item in batch_summary.get("batch_summaries", []) or []:
+            related.update(cls._extract_batch_entities(item))
+
         for event in batch_summary.get("key_events", []) or []:
             if isinstance(event, dict):
                 related.update(cls._strings_from(event.get("characters", [])))
 
-        changes = batch_summary.get("state_changes", {}) or {}
-        if isinstance(changes, dict):
-            for char in changes.get("characters", []) or []:
-                if isinstance(char, dict):
-                    related.update(cls._strings_from(char.get("canonical_name", "")))
-                    related.update(cls._strings_from(char.get("aliases", [])))
-
-            for rel in changes.get("relations", []) or []:
-                if isinstance(rel, dict):
-                    related.update(cls._strings_from(rel.get("from", "")))
-                    related.update(cls._strings_from(rel.get("to", "")))
-
-            for faction in changes.get("factions", []) or []:
-                if isinstance(faction, dict):
-                    related.update(cls._strings_from(faction.get("canonical_name", "")))
-                    related.update(cls._strings_from(faction.get("aliases", [])))
-                    related.update(cls._strings_from(faction.get("members", [])))
-
-            for item in changes.get("worldbuilding", []) or []:
-                if isinstance(item, dict):
-                    related.update(cls._strings_from(item.get("name", "")))
+        for char in batch_summary.get("character_state_changes", []) or []:
+            if isinstance(char, dict):
+                related.update(cls._strings_from(char.get("name", "")))
 
         for thread_key in ("open_threads", "resolved_threads"):
             for thread in batch_summary.get(thread_key, []) or []:
-                if isinstance(thread, dict):
-                    related.update(cls._strings_from(thread.get("related_entities", [])))
-
-        for entity in batch_summary.get("entity_registry_delta", []) or []:
-            if isinstance(entity, dict):
-                related.update(cls._strings_from(entity.get("canonical_name", "")))
-                related.update(cls._strings_from(entity.get("aliases", [])))
+                related.update(cls._strings_from(thread))
 
         return {name for name in related if name}
-
-    @staticmethod
-    def _expand_related_entities(related: set[str], aliases: object) -> set[str]:
-        expanded = set(related)
-        if not isinstance(aliases, dict):
-            return expanded
-
-        changed = True
-        while changed:
-            changed = False
-            for alias, canonical in aliases.items():
-                alias = str(alias).strip()
-                canonical = str(canonical).strip()
-                if not alias or not canonical:
-                    continue
-                if alias in expanded and canonical not in expanded:
-                    expanded.add(canonical)
-                    changed = True
-                if canonical in expanded and alias not in expanded:
-                    expanded.add(alias)
-                    changed = True
-        return expanded
 
     @classmethod
     def _item_mentions_entities(cls, item: object, names: set[str]) -> bool:
@@ -420,118 +525,24 @@ class StateManager:
         result = {}
         for name, info in characters.items():
             info = info if isinstance(info, dict) else {}
-            aliases = cls._strings_from(info.get("aliases", []))
-            if name not in related and not any(alias in related for alias in aliases):
+            if name not in related:
                 continue
             result[name] = {
-                "aliases": aliases,
                 "status": cls._tail_text(info.get("status", ""), 800),
-                "goals": cls._tail_text(info.get("goals", ""), 800),
-                "abilities": info.get("abilities", []) if isinstance(info.get("abilities"), list) else [],
                 "recent_development": cls._tail_text(info.get("development", ""), 1200),
             }
-        return result
-
-    @classmethod
-    def _relevant_relations(cls, state: dict, related: set[str]) -> list:
-        relations = state.get("character_relations", [])
-        if not isinstance(relations, list) or not related:
-            return []
-
-        result = []
-        for rel in relations:
-            if not isinstance(rel, dict):
-                continue
-            source = str(rel.get("from") or "").strip()
-            target = str(rel.get("to") or "").strip()
-            if source not in related and target not in related:
-                continue
-            result.append({
-                "from": source,
-                "to": target,
-                "relation": cls._tail_text(rel.get("relation", ""), 600),
-                "change": cls._tail_text(rel.get("change", ""), 600),
-                "recent_history": cls._tail_text(rel.get("history", ""), 1000),
-            })
-        return result[-50:]
-
-    @classmethod
-    def _relevant_factions(cls, state: dict, related: set[str]) -> dict:
-        factions = state.get("factions", {})
-        if not isinstance(factions, dict) or not related:
-            return {}
-
-        result = {}
-        for name, info in factions.items():
-            info = info if isinstance(info, dict) else {}
-            aliases = cls._strings_from(info.get("aliases", []))
-            members = cls._strings_from(info.get("members", []))
-            if (
-                name not in related
-                and not any(alias in related for alias in aliases)
-                and not any(member in related for member in members)
-            ):
-                continue
-            result[name] = {
-                "aliases": aliases,
-                "status": cls._tail_text(info.get("status", ""), 800),
-                "members": members,
-                "goals": cls._tail_text(info.get("goals", ""), 800),
-                "relations": info.get("relations", []) if isinstance(info.get("relations"), list) else [],
-                "recent_development": cls._tail_text(info.get("development", ""), 1200),
-            }
-        return result
-
-    @classmethod
-    def _relevant_aliases(cls, state: dict, related: set[str]) -> dict:
-        aliases = state.get("entity_aliases", {})
-        if not isinstance(aliases, dict) or not related:
-            return {}
-        result = {}
-        for alias, canonical in aliases.items():
-            alias_text = str(alias).strip()
-            canonical_text = str(canonical).strip()
-            if alias_text in related or canonical_text in related:
-                result[alias_text] = canonical_text
-        return result
-
-    @classmethod
-    def _worldbuilding_brief(cls, state: dict, related: set[str]) -> dict:
-        world = state.get("worldbuilding", {})
-        if not isinstance(world, dict):
-            return {"rules": [], "locations": [], "items": [], "other": []}
-
-        result = {}
-        for key in ("rules", "locations", "items", "other"):
-            values = world.get(key, [])
-            if not isinstance(values, list):
-                result[key] = []
-                continue
-            relevant = cls._filter_items_by_entities(values, related, limit=20)
-            recent = cls._recent_items(values, limit=10)
-            result[key] = cls._dedupe_items(relevant + recent)
         return result
 
     @classmethod
     def _append_unique_items(cls, target: list, items: object):
         if not isinstance(items, list):
-            seen = {cls._canonical_key(item) for item in target}
+            items = [items] if items else []
+        seen = {cls._canonical_key(item) for item in target}
         for item in items:
             key = cls._canonical_key(item)
             if key and key not in seen:
                 target.append(item)
                 seen.add(key)
-
-    @staticmethod
-    def _merge_entity_aliases(state: dict, aliases: object):
-        if not isinstance(aliases, dict):
-            return
-        target = state.setdefault("entity_aliases", {})
-        for alias, canonical in aliases.items():
-            alias = str(alias).strip()
-            canonical = str(canonical).strip()
-            if alias and canonical:
-                target[alias] = canonical
 
     @staticmethod
     def _append_main_plot(state: dict, text: object):
@@ -543,15 +554,6 @@ class StateManager:
             return
         state["main_plot"] = f"{current}\n\n{text}".strip() if current else text
 
-    @classmethod
-    def _merge_list_field(cls, target: dict, field: str, values: object):
-        existing = target.setdefault(field, [])
-        if not isinstance(existing, list):
-            existing = [existing] if existing else []
-            target[field] = existing
-        incoming = values if isinstance(values, list) else ([values] if values else [])
-        cls._append_unique_items(existing, incoming)
-
     @staticmethod
     def _append_text_field(target: dict, field: str, value: object):
         value = str(value or "").strip()
@@ -562,114 +564,26 @@ class StateManager:
             target[field] = value
         elif value not in current:
             target[field] = f"{current}\n\n{value}"
-            return
-            return
-            target[field] = f"{current}；{value}"
 
     @classmethod
     def _upsert_characters(cls, state: dict, updates: object):
         if not isinstance(updates, dict):
             return
         characters = state.setdefault("characters", {})
-        aliases = state.setdefault("entity_aliases", {})
         for name, info in updates.items():
             if not isinstance(info, dict):
                 continue
-            canonical = str(info.get("canonical_name") or name).strip()
-            if not canonical:
+            name = str(name).strip()
+            if not name:
                 continue
-            current = characters.setdefault(canonical, {
-                "aliases": [],
+            current = characters.setdefault(name, {
                 "status": "",
-                "goals": "",
-                "abilities": [],
                 "development": "",
             })
-            cls._merge_list_field(current, "aliases", info.get("aliases", []))
-            for alias in current.get("aliases", []):
-                aliases[str(alias)] = canonical
-            for field in ("status", "goals"):
-                value = str(info.get(field) or "").strip()
-                if value:
-                    current[field] = value
-            cls._merge_list_field(current, "abilities", info.get("abilities", []))
+            value = str(info.get("status") or "").strip()
+            if value:
+                current["status"] = value
             cls._append_text_field(current, "development", info.get("development", ""))
-
-    @classmethod
-    def _upsert_relations(cls, state: dict, updates: object):
-        if not isinstance(updates, list):
-            return
-        relations = state.setdefault("character_relations", [])
-        for rel in updates:
-            if not isinstance(rel, dict):
-                continue
-            source = str(rel.get("from") or "").strip()
-            target = str(rel.get("to") or "").strip()
-            if not source or not target:
-                continue
-            existing = None
-            for item in relations:
-                if item.get("from") == source and item.get("to") == target:
-                    existing = item
-                    break
-            if existing is None:
-                existing = {"from": source, "to": target, "relation": "", "history": ""}
-                relations.append(existing)
-            for field in ("relation", "change"):
-                value = str(rel.get(field) or "").strip()
-                if value:
-                    existing[field] = value
-            cls._append_text_field(existing, "history", rel.get("history_append", ""))
-
-    @classmethod
-    def _upsert_factions(cls, state: dict, updates: object):
-        if not isinstance(updates, dict):
-            return
-        factions = state.setdefault("factions", {})
-        aliases = state.setdefault("entity_aliases", {})
-        for name, info in updates.items():
-            if not isinstance(info, dict):
-                continue
-            canonical = str(info.get("canonical_name") or name).strip()
-            if not canonical:
-                continue
-            current = factions.setdefault(canonical, {
-                "aliases": [],
-                "status": "",
-                "members": [],
-                "goals": "",
-                "relations": [],
-                "development": "",
-            })
-            cls._merge_list_field(current, "aliases", info.get("aliases", []))
-            for alias in current.get("aliases", []):
-                aliases[str(alias)] = canonical
-            for field in ("status", "goals"):
-                value = str(info.get(field) or "").strip()
-                if value:
-                    current[field] = value
-            cls._merge_list_field(current, "members", info.get("members", []))
-            cls._merge_list_field(current, "relations", info.get("relations", []))
-            cls._append_text_field(current, "development", info.get("development", ""))
-
-    @classmethod
-    def _append_worldbuilding(cls, state: dict, updates: object):
-        if not isinstance(updates, dict):
-            return
-        world = state.setdefault("worldbuilding", {})
-        category_map = {
-            "rules": "rules",
-            "locations": "locations",
-            "items": "items",
-            "other": "other",
-            "rule": "rules",
-            "location": "locations",
-            "item": "items",
-        }
-        for key, values in updates.items():
-            target_key = category_map.get(str(key), "other")
-            target = world.setdefault(target_key, [])
-            cls._append_unique_items(target, values if isinstance(values, list) else [values])
 
     @classmethod
     def _resolve_foreshadowing(cls, state: dict, resolutions: object):
@@ -728,20 +642,78 @@ class StateManager:
         self._write_json(path, summary)
         logger.debug(f"Batch {batch_index} summary saved.")
 
+    def save_batch_dry_run_one(self, batch_index: int, summary: dict) -> Path:
+        """Save one preview batch summary without touching real batch progress."""
+        _ensure_dir(self._batch_dry_run_one_dir, exist_ok=True)
+        path = self._batch_dry_run_one_dir / f"batch_{batch_index:04d}.json"
+        self._write_json(path, summary)
+        logger.info("Dry-run batch %s summary saved: %s", batch_index, path)
+        return path
+
     def load_batch_summary(self, batch_index: int) -> Optional[dict]:
         path = self._batches_dir / f"batch_{batch_index:04d}.json"
         if path.exists():
             return self._read_json(path)
         return None
 
+    def load_batch_summaries(self, batch_indices: list[int]) -> list[dict]:
+        summaries = []
+        for index in batch_indices:
+            summary = self.load_batch_summary(index)
+            if summary:
+                summaries.append(summary)
+            else:
+                logger.warning(f"Missing batch summary for index {index}")
+        return summaries
+
     # ── Helpers ───────────────────────────────────────────────────────────────
 
     @staticmethod
     def _read_json(path: Path) -> dict:
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        start = time.perf_counter()
+        logger.debug("Disk read start | path=%s", path)
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            logger.debug(
+                "Disk read failed | path=%s elapsed=%.3fs",
+                path,
+                time.perf_counter() - start,
+                exc_info=True,
+            )
+            raise
+        logger.debug(
+            "Disk read end | path=%s elapsed=%.3fs",
+            path,
+            time.perf_counter() - start,
+        )
+        return data
 
     @staticmethod
     def _write_json(path: Path, data: dict):
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        start = time.perf_counter()
+        logger.debug("Disk write start | path=%s", path)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            logger.debug(
+                "Disk write failed | path=%s elapsed=%.3fs",
+                path,
+                time.perf_counter() - start,
+                exc_info=True,
+            )
+            raise
+        logger.debug(
+            "Disk write end | path=%s elapsed=%.3fs",
+            path,
+            time.perf_counter() - start,
+        )
+
+    @staticmethod
+    def _index_from_filename(path: Path) -> Optional[int]:
+        digits = path.stem.rsplit("_", 1)[-1]
+        if not digits.isdigit():
+            return None
+        return int(digits)

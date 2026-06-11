@@ -4,6 +4,7 @@ Covers: OpenAI, Ollama, local OpenAI-compatible APIs.
 """
 
 import logging
+import time
 from typing import Optional
 from storyledger.llm.base import BaseLLMClient, LLMResponse
 from storyledger.config import ModelInstance
@@ -66,9 +67,25 @@ class OpenAIClient(BaseLLMClient):
         if self._json_mode:
             kwargs["response_format"] = {"type": "json_object"}
 
+        start = time.perf_counter()
+        logger.debug(
+            "External SDK call start | provider=%s model=%s json_mode=%s prompt_chars=%s system_chars=%s",
+            self._name,
+            self._model,
+            self._json_mode,
+            len(prompt or ""),
+            len(system or ""),
+        )
         try:
             response = self._client.chat.completions.create(**kwargs)
         except Exception:
+            logger.debug(
+                "External SDK call failed | provider=%s model=%s elapsed=%.3fs",
+                self._name,
+                self._model,
+                time.perf_counter() - start,
+                exc_info=True,
+            )
             if not self._json_mode:
                 raise
             logger.warning(
@@ -76,7 +93,36 @@ class OpenAIClient(BaseLLMClient):
                 self._model,
             )
             kwargs.pop("response_format", None)
-            response = self._client.chat.completions.create(**kwargs)
+            retry_start = time.perf_counter()
+            logger.debug(
+                "External SDK retry start | provider=%s model=%s json_mode=false",
+                self._name,
+                self._model,
+            )
+            try:
+                response = self._client.chat.completions.create(**kwargs)
+            except Exception:
+                logger.debug(
+                    "External SDK retry failed | provider=%s model=%s elapsed=%.3fs",
+                    self._name,
+                    self._model,
+                    time.perf_counter() - retry_start,
+                    exc_info=True,
+                )
+                raise
+            logger.debug(
+                "External SDK retry end | provider=%s model=%s elapsed=%.3fs",
+                self._name,
+                self._model,
+                time.perf_counter() - retry_start,
+            )
+        else:
+            logger.debug(
+                "External SDK call end | provider=%s model=%s elapsed=%.3fs",
+                self._name,
+                self._model,
+                time.perf_counter() - start,
+            )
 
         content = response.choices[0].message.content
         usage = response.usage

@@ -44,7 +44,12 @@ class ChunkingConfig:
         ])
         self.chunk_tokens: int = raw.get("chunk_tokens", 2000)
         self.batch_size: int   = raw.get("batch_size", 5)
-        self.overlap_tokens: int = raw.get("overlap_tokens", 200)
+        self.state_update_batch_size: int = raw.get("state_update_batch_size", 5)
+        self.chunk_overlap_tokens: int = raw.get(
+            "chunk_overlap_tokens",
+            raw.get("overlap_tokens", 0),
+        )
+        self.batch_overlap_tokens: int = raw.get("batch_overlap_tokens", 0)
 
 
 class RateLimitConfig:
@@ -88,6 +93,7 @@ class ProgressConfig:
 class LoggingConfig:
     def __init__(self, raw: dict):
         self.level: str = raw.get("level", "INFO")
+        self.dir: str = raw.get("dir", "logs")
 
 
 # ── Model Instance ────────────────────────────────────────────────────────────

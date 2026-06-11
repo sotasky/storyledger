@@ -5,8 +5,15 @@
 __pycache__/
 
 output/
-story_storage
+story_storage/
+output/
+logs/
+test/
 
 
 *.pyc
 *.zip
+
+
+token_trace.md
+

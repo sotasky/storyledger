@@ -8,6 +8,7 @@ Converts the current Story State into JSON and a readable Markdown report.
 
 import json
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -17,7 +18,14 @@ logger = logging.getLogger(__name__)
 class Exporter:
     def __init__(self, output_dir: str, formats: list[str]):
         self._dir = Path(output_dir)
+        start = time.perf_counter()
+        logger.debug("Disk mkdir start | path=%s", self._dir)
         self._dir.mkdir(parents=True, exist_ok=True)
+        logger.debug(
+            "Disk mkdir end | path=%s elapsed=%.3fs",
+            self._dir,
+            time.perf_counter() - start,
+        )
         self._formats = formats
 
     def export(self, story_state: dict, source_file: str = ""):
@@ -32,7 +40,7 @@ class Exporter:
 
         if "markdown" in self._formats:
             path = self._dir / f"story_report_{ts}.md"
-            path.write_text(self._render_markdown(story_state, source_file), encoding="utf-8")
+            self._write_text(path, self._render_markdown(story_state, source_file))
             exported.append(str(path))
             logger.info(f"Markdown exported: {path}")
 
@@ -40,8 +48,44 @@ class Exporter:
 
     @staticmethod
     def _write_json(path: Path, data: dict):
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        start = time.perf_counter()
+        logger.debug("Disk write start | path=%s", path)
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            logger.debug(
+                "Disk write failed | path=%s elapsed=%.3fs",
+                path,
+                time.perf_counter() - start,
+                exc_info=True,
+            )
+            raise
+        logger.debug(
+            "Disk write end | path=%s elapsed=%.3fs",
+            path,
+            time.perf_counter() - start,
+        )
+
+    @staticmethod
+    def _write_text(path: Path, text: str):
+        start = time.perf_counter()
+        logger.debug("Disk write start | path=%s chars=%s", path, len(text))
+        try:
+            path.write_text(text, encoding="utf-8")
+        except Exception:
+            logger.debug(
+                "Disk write failed | path=%s elapsed=%.3fs",
+                path,
+                time.perf_counter() - start,
+                exc_info=True,
+            )
+            raise
+        logger.debug(
+            "Disk write end | path=%s elapsed=%.3fs",
+            path,
+            time.perf_counter() - start,
+        )
 
     @staticmethod
     def _join(values) -> str:
@@ -53,6 +97,9 @@ class Exporter:
 
     @staticmethod
     def _source_text(item: dict) -> str:
+        source_chunks = item.get("source_chunks")
+        if isinstance(source_chunks, list) and source_chunks:
+            return "chunks " + ", ".join(str(chunk) for chunk in source_chunks)
         source = item.get("source")
         if not isinstance(source, dict):
             return ""
@@ -93,10 +140,6 @@ class Exporter:
                     continue
                 event = item.get("event", "")
                 meta = []
-                if item.get("event_type"):
-                    meta.append(str(item["event_type"]))
-                if item.get("importance") is not None:
-                    meta.append(f"importance={item['importance']}")
                 source = self._source_text(item)
                 if source:
                     meta.append(source)
@@ -105,10 +148,6 @@ class Exporter:
                 chars = self._join(item.get("characters", []))
                 if chars:
                     lines.append(f"  - 相关人物：{chars}")
-                if item.get("significance"):
-                    lines.append(f"  - 重要性：{item['significance']}")
-                if item.get("evidence_quote"):
-                    lines.append(f"  - 证据：{item['evidence_quote']}")
         else:
             lines.append("（暂无）")
         lines += ["", "---", ""]
@@ -119,92 +158,12 @@ class Exporter:
             for name, info in characters.items():
                 info = info if isinstance(info, dict) else {}
                 lines.append(f"### {name}")
-                aliases = self._join(info.get("aliases", []))
-                if aliases:
-                    lines.append(f"- 别名：{aliases}")
                 if info.get("status"):
                     lines.append(f"- 当前状态：{info['status']}")
-                if info.get("goals"):
-                    lines.append(f"- 当前目标：{info['goals']}")
-                abilities = self._join(info.get("abilities", []))
-                if abilities:
-                    lines.append(f"- 能力/身份：{abilities}")
                 if info.get("development"):
                     lines.append(f"- 发展轨迹：{info['development']}")
                 lines.append("")
         else:
-            lines.append("（暂无）")
-        lines += ["---", ""]
-
-        lines += ["## 人物关系", ""]
-        relations = s.get("character_relations", [])
-        if relations:
-            for rel in relations:
-                if not isinstance(rel, dict):
-                    lines.append(f"- {rel}")
-                    continue
-                line = f"- **{rel.get('from', '')}** -> **{rel.get('to', '')}**：{rel.get('relation', '')}"
-                if rel.get("change"):
-                    line += f"（变化：{rel['change']}）"
-                if rel.get("history"):
-                    line += f"；{rel['history']}"
-                lines.append(line)
-        else:
-            lines.append("（暂无）")
-        lines += ["", "---", ""]
-
-        lines += ["## 势力状态", ""]
-        factions = s.get("factions", {})
-        if factions:
-            for name, info in factions.items():
-                info = info if isinstance(info, dict) else {}
-                lines.append(f"### {name}")
-                aliases = self._join(info.get("aliases", []))
-                if aliases:
-                    lines.append(f"- 别名：{aliases}")
-                if info.get("status"):
-                    lines.append(f"- 状态：{info['status']}")
-                members = self._join(info.get("members", []))
-                if members:
-                    lines.append(f"- 主要成员：{members}")
-                if info.get("goals"):
-                    lines.append(f"- 目标：{info['goals']}")
-                rels = self._join(info.get("relations", []))
-                if rels:
-                    lines.append(f"- 外部关系：{rels}")
-                if info.get("development"):
-                    lines.append(f"- 发展：{info['development']}")
-                lines.append("")
-        else:
-            lines.append("（暂无）")
-        lines += ["---", ""]
-
-        aliases = s.get("entity_aliases", {})
-        if aliases:
-            lines += ["## 实体别名表", ""]
-            for alias, canonical in sorted(aliases.items()):
-                if alias != canonical:
-                    lines.append(f"- {alias} -> {canonical}")
-            lines += ["", "---", ""]
-
-        lines += ["## 世界观设定", ""]
-        wb = s.get("worldbuilding", {})
-        labels = [
-            ("rules", "规则/体系"),
-            ("locations", "重要地点"),
-            ("items", "重要物品"),
-            ("other", "其他设定"),
-        ]
-        any_wb = False
-        for key, label in labels:
-            items = wb.get(key, []) if isinstance(wb, dict) else []
-            if items:
-                any_wb = True
-                lines.append(f"### {label}")
-                for item in items:
-                    lines.append(f"- {item}")
-                lines.append("")
-        if not any_wb:
             lines.append("（暂无）")
         lines += ["---", ""]
 

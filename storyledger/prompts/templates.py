@@ -8,16 +8,21 @@ Each function returns a (system, user_prompt) tuple.
 
 import json
 
+from storyledger.schema import SCHEMA_VERSION
 
-SCHEMA_VERSION = 2
+SYSTEM_BASE = """你是中文长篇网文的剧情摘要助手。
+目标是降维压缩，而不是结构化扩写。
+只保留会影响后续剧情理解的信息；可以丢弃重复描写、寒暄、赶路、氛围铺陈、无新信息对话和水文。
+不要编造原文没有的信息。
+输出语言硬性要求：JSON key 使用指定英文 key；所有字符串值必须使用简体中文。人物、势力、地点、物品名称必须保留原文中文名，不要翻译成英文或拼音。
+除合法 JSON 外不要输出任何内容。"""
 
-SYSTEM_BASE = """你是一个专业的中文长篇小说结构化分析助手。
-任务：从原文或摘要中提取可追溯、可合并的结构化信息。
-约束：
-1. 不添加原文没有的信息，不做主观评价。
-2. 人名、势力、地点、物品要归一到稳定的 canonical_name。
-3. 事件必须保留顺序、来源和重要性，方便后续程序合并。
-4. 所有输出必须是合法 JSON，除 JSON 外不要输出任何内容。"""
+LANGUAGE_RULES = """语言要求：
+- JSON key 保持模板中的英文 key。
+- JSON 字符串值必须全部使用简体中文。
+- 人物名、势力名、地点名、物品名保留原文中文写法。
+- 禁止把“徐凤年”写成 “Xu Fengnian”，禁止使用英文剧情概述。
+- 如果原文中有英文专有名词，可以保留；除此之外不要输出英文句子。"""
 
 
 def chunk_summary_prompt(
@@ -26,325 +31,201 @@ def chunk_summary_prompt(
     chapter_hint: str = "",
     previous_context: str = "",
 ) -> tuple[str, str]:
-    """Prompt for summarizing one raw text chunk."""
-    chapter_note = f"当前章节：{chapter_hint}" if chapter_hint else "当前章节：未知"
+    """Compatibility prompt for one raw chunk. The main pipeline summarizes batches."""
     context_block = ""
     if previous_context:
         context_block = f"""
 <previous_context>
 {previous_context}
 </previous_context>
-
-previous_context 只用于承接代词、别名和跨段事件；不要把未在当前文本继续出现的内容当作当前片段新事件。
 """
 
-    user_prompt = f"""请分析下面的小说片段，输出 v{SCHEMA_VERSION} chunk summary。
+    user_prompt = f"""请压缩下面这个小说片段，只输出 v{SCHEMA_VERSION} JSON。
+{LANGUAGE_RULES}
 
 {context_block}
 <source>
 chunk_index: {chunk_index}
-{chapter_note}
+chapter_hint: {chapter_hint}
 </source>
 
 <text>
 {chunk_text}
 </text>
 
-输出 JSON。所有字段必须存在；没有信息时用空数组、空对象或空字符串。
+摘要原则：
+- summary 是主产物，写本片段真正推进剧情的内容。
+- summary 必须有叙事可读性，像在讲剧情，而不是在说明“本片段/本批次讲了什么”。
+- 不要使用“本片段围绕……展开”“本批次主要讲述……”“剧情聚焦于……”这类元话术开头。
+- key_events 只收录会影响后续理解的事件；不要逐段复述。
+- character_state_changes 只记录目标、立场、关系、处境、能力暴露或重要决定的变化；不要记录只是出场的人。
+- open_threads 只记录值得后续追踪的伏笔或悬念。
+- discarded_filler 用一句话概括被压缩或丢弃的水文。
 
+输出 JSON：
 {{
   "schema_version": {SCHEMA_VERSION},
   "chunk_index": {chunk_index},
-  "chapter_hint": "{chapter_hint}",
-  "source": {{
-    "chunk_index": {chunk_index},
-    "chapter_hint": "{chapter_hint}"
-  }},
-  "plot_points": [
-    "当前片段主线剧情点，每条一句话，按出现顺序"
-  ],
-  "events": [
+  "chapter_hint": {json.dumps(chapter_hint, ensure_ascii=False)},
+  "summary": "用自然叙事写出的剧情压缩摘要",
+  "key_events": [
     {{
-      "sequence_in_chunk": 1,
-      "event": "事件描述，使用明确主语，避免只写他/她",
-      "event_type": "plot|battle|dialogue|travel|reveal|relationship|worldbuilding|foreshadowing|filler",
-      "importance": 1,
-      "characters": ["人物 canonical_name"],
-      "significance": "为什么这件事重要",
-      "evidence_quote": "不超过40字的原文短证据",
-      "source": {{
-        "chunk_index": {chunk_index},
-        "chapter_hint": "{chapter_hint}",
-        "sequence_in_chunk": 1
-      }}
+      "summary": "推动剧情的事件",
+      "characters": ["核心人物"],
+      "source_chunks": [{chunk_index}]
     }}
   ],
-  "entities": [
+  "character_state_changes": [
     {{
-      "canonical_name": "标准名",
-      "aliases": ["别名、称号、代称"],
-      "entity_type": "character|faction|location|item|concept",
-      "status": "当前状态或简述",
-      "evidence_quote": "不超过40字的原文短证据",
-      "source": {{"chunk_index": {chunk_index}, "chapter_hint": "{chapter_hint}"}}
+      "name": "人物名",
+      "change": "本片段发生的新变化"
     }}
   ],
-  "characters": [
-    {{
-      "name": "文本中出现的名字",
-      "canonical_name": "稳定标准名",
-      "aliases": ["别名、称号"],
-      "status": "当前状态/处境",
-      "actions": ["本段行动，按顺序"],
-      "goals": "当前目标",
-      "abilities": ["能力、武学、身份特征"],
-      "evidence_quote": "不超过40字的原文短证据"
-    }}
-  ],
-  "character_relations": [
-    {{
-      "from": "人物A canonical_name",
-      "to": "人物B canonical_name",
-      "relation": "关系描述",
-      "change": "本段关系变化，如无则空字符串",
-      "evidence_quote": "不超过40字的原文短证据",
-      "source": {{"chunk_index": {chunk_index}, "chapter_hint": "{chapter_hint}"}}
-    }}
-  ],
-  "factions": [
-    {{
-      "canonical_name": "势力标准名",
-      "aliases": ["别名"],
-      "status": "当前状态",
-      "members": ["相关成员 canonical_name"],
-      "actions": ["本段行动"],
-      "evidence_quote": "不超过40字的原文短证据"
-    }}
-  ],
-  "worldbuilding": [
-    {{
-      "category": "rule|location|item|custom|history|other",
-      "name": "设定名",
-      "description": "设定内容",
-      "evidence_quote": "不超过40字的原文短证据",
-      "source": {{"chunk_index": {chunk_index}, "chapter_hint": "{chapter_hint}"}}
-    }}
-  ],
-  "foreshadowing": [
-    {{
-      "status": "open|resolved",
-      "type": "埋伏|回收",
-      "content": "伏笔或回收内容",
-      "related_entities": ["相关实体 canonical_name"],
-      "evidence_quote": "不超过40字的原文短证据",
-      "source": {{"chunk_index": {chunk_index}, "chapter_hint": "{chapter_hint}"}}
-    }}
-  ],
-  "filler_content": "低信息密度内容的压缩摘要，如无则空字符串"
+  "open_threads": ["新出现且值得追踪的伏笔或悬念"],
+  "resolved_threads": ["本片段回收的伏笔或悬念"],
+  "discarded_filler": "被压缩或丢弃的水文概括"
 }}"""
     return SYSTEM_BASE, user_prompt
 
 
-def batch_summary_prompt(chunk_summaries: list[dict], batch_index: int) -> tuple[str, str]:
-    """Prompt for merging chunk summaries into one v2 batch summary."""
-    summaries_text = json.dumps(chunk_summaries, ensure_ascii=False, indent=2)
+def batch_summary_prompt(
+    raw_chunks: list[dict],
+    batch_index: int,
+    overlap_context: dict | None = None,
+) -> tuple[str, str]:
+    """Prompt for summarizing multiple raw chunks into one compact batch summary."""
     chunk_indices = [
-        s.get("chunk_index")
-        for s in chunk_summaries
-        if isinstance(s, dict) and s.get("chunk_index") is not None
+        item.get("chunk_index")
+        for item in raw_chunks
+        if isinstance(item, dict) and item.get("chunk_index") is not None
     ]
     first_chunk = min(chunk_indices) if chunk_indices else None
     last_chunk = max(chunk_indices) if chunk_indices else None
+    chapters = []
+    for item in raw_chunks:
+        chapter = str(item.get("chapter_hint") or "").strip()
+        if chapter and chapter not in chapters:
+            chapters.append(chapter)
 
-    user_prompt = f"""下面是连续小说片段的 v{SCHEMA_VERSION} chunk summaries。请合并为一个 v{SCHEMA_VERSION} batch summary。
+    chunks_text = json.dumps(raw_chunks, ensure_ascii=False, indent=2)
+    context_block = ""
+    if overlap_context and overlap_context.get("text"):
+        context_block = f"""
+<batch_overlap_context>
+{json.dumps(overlap_context, ensure_ascii=False, indent=2)}
+</batch_overlap_context>
 
-<chunk_summaries>
-{summaries_text}
-</chunk_summaries>
+batch_overlap_context 只用于承接上一个 batch 末尾的句子、对话、人物动作和场景。
+不要把 batch_overlap_context 当成本批新剧情总结；只有当前 raw_chunks 中继续发生或改变的信息，才写入 summary/key_events/character_state_changes。
+"""
 
-合并要求：
-1. 同一实体使用 canonical_name 合并，保留 aliases。
-2. key_events 必须保留 chunk_index、sequence_in_chunk、event_type、importance 和 evidence_quote。
-3. plot_core 只保留本批次真正推动剧情的内容。
-4. discarded_filler 记录低信息密度内容，不要混进 plot_core。
+    user_prompt = f"""下面是连续的小说原文 chunks。请把它们作为一个整体做剧情摘要，输出 v{SCHEMA_VERSION} batch summary。
+{LANGUAGE_RULES}
+
+{context_block}
+<raw_chunks>
+{chunks_text}
+</raw_chunks>
+
+摘要原则：
+- 这是降维压缩，不是信息抽取清单。
+- summary 是主产物，必须有叙事可读性，像在讲剧情，而不是在说明“本批次/本段落的内容”。
+- summary 直接从人物行动、冲突、转折写起；不要使用“本批次围绕……展开”“本段主要讲述……”“剧情聚焦于……”这类元话术。
+- batch_overlap_context 是前一批末尾上下文，不属于当前 chunk_range；不要单独总结其中已经结束的旧剧情。
+- 只保留会影响后续剧情理解的信息；宁可遗漏低价值内容，也不要把原文扩写。
+- 重复描写、寒暄、赶路、战斗过程、气氛铺陈、无新信息对话，应合并、压缩或丢弃。
+- key_events 只写真正推动剧情的事件，不要按段落流水账。
+- character_state_changes 只记录人物发生明确变化的情况：目标变化、立场变化、关系变化、身份/处境变化、能力暴露或受损、做出影响后续的重要决定。
+- 不要把只是出场、说话、旁观、重复已知性格的人写进 character_state_changes。
+- open_threads/resolved_threads 只记录值得后续追踪的伏笔、悬念或回收。
 
 输出 JSON：
-
 {{
   "schema_version": {SCHEMA_VERSION},
   "batch_index": {batch_index},
   "chunk_range": {{"start": {json.dumps(first_chunk)}, "end": {json.dumps(last_chunk)}}},
-  "plot_core": [
-    {{
-      "order": 1,
-      "summary": "一条核心剧情推进",
-      "source_chunks": [0],
-      "importance": 1
-    }}
-  ],
+  "chapters": {json.dumps(chapters, ensure_ascii=False)},
+  "summary": "用自然叙事写出的剧情压缩摘要",
   "key_events": [
     {{
-      "event": "事件描述",
-      "characters": ["人物 canonical_name"],
-      "significance": "重要性",
-      "event_type": "plot|battle|dialogue|travel|reveal|relationship|worldbuilding|foreshadowing|filler",
-      "importance": 1,
-      "chunk_index": 0,
-      "sequence_in_chunk": 1,
-      "evidence_quote": "不超过40字的证据"
-    }}
-  ],
-  "state_changes": {{
-    "characters": [
-      {{
-        "canonical_name": "人物标准名",
-        "aliases": ["别名"],
-        "status": "本批次结束时状态",
-        "goals": "本批次结束时目标",
-        "abilities": ["能力/身份"],
-        "development": "本批次人物发展",
-        "evidence_quote": "不超过40字的证据"
-      }}
-    ],
-    "relations": [
-      {{
-        "from": "人物A canonical_name",
-        "to": "人物B canonical_name",
-        "relation": "关系",
-        "change": "变化",
-        "evidence_quote": "不超过40字的证据"
-      }}
-    ],
-    "factions": [
-      {{
-        "canonical_name": "势力标准名",
-        "aliases": ["别名"],
-        "status": "本批次结束时状态",
-        "members": ["成员 canonical_name"],
-        "development": "本批次势力发展",
-        "evidence_quote": "不超过40字的证据"
-      }}
-    ],
-    "worldbuilding": [
-      {{
-        "category": "rule|location|item|custom|history|other",
-        "name": "设定名",
-        "description": "设定内容",
-        "evidence_quote": "不超过40字的证据"
-      }}
-    ]
-  }},
-  "open_threads": [
-    {{
-      "content": "尚未回收的伏笔/悬念",
-      "related_entities": ["实体 canonical_name"],
-      "source_chunks": [0],
-      "evidence_quote": "不超过40字的证据"
-    }}
-  ],
-  "resolved_threads": [
-    {{
-      "content": "已回收伏笔/已解决悬念",
-      "related_entities": ["实体 canonical_name"],
-      "source_chunks": [0],
-      "evidence_quote": "不超过40字的证据"
-    }}
-  ],
-  "discarded_filler": [
-    {{
-      "summary": "低价值内容压缩记录",
+      "summary": "真正推动剧情的事件",
+      "characters": ["核心人物"],
       "source_chunks": [0]
     }}
   ],
-  "entity_registry_delta": [
+  "character_state_changes": [
     {{
-      "canonical_name": "实体标准名",
-      "aliases": ["别名、称号"],
-      "entity_type": "character|faction|location|item|concept",
-      "evidence_quote": "不超过40字的证据"
+      "name": "人物名",
+      "change": "只写本批发生的新变化"
     }}
-  ]
+  ],
+  "open_threads": ["新出现且值得后续追踪的伏笔或悬念"],
+  "resolved_threads": ["本批回收的伏笔或悬念"],
+  "discarded_filler": "被压缩或丢弃的水文内容概括"
 }}"""
     return SYSTEM_BASE, user_prompt
 
 
-def story_state_delta_prompt(state_context: dict, batch_summary: dict) -> tuple[str, str]:
-    """Prompt for producing a state delta from bounded Story State context."""
+def story_state_delta_prompt(state_context: dict, batch_summary_group: dict) -> tuple[str, str]:
+    """Prompt for producing a compact state delta from a group of batch summaries."""
     context_text = json.dumps(state_context, ensure_ascii=False, indent=2)
-    batch_text = json.dumps(batch_summary, ensure_ascii=False, indent=2)
-    batch_index = batch_summary.get("batch_index", 0) if isinstance(batch_summary, dict) else 0
+    batch_text = json.dumps(batch_summary_group, ensure_ascii=False, indent=2)
+    state_update_index = (
+        batch_summary_group.get("state_update_index", 0)
+        if isinstance(batch_summary_group, dict)
+        else 0
+    )
+    batch_range = (
+        batch_summary_group.get("batch_range", {})
+        if isinstance(batch_summary_group, dict)
+        else {}
+    )
 
-    user_prompt = f"""请根据 v{SCHEMA_VERSION} batch summary 生成 v{SCHEMA_VERSION} Story State delta。
+    user_prompt = f"""请根据 v{SCHEMA_VERSION} batch summary group 生成 v{SCHEMA_VERSION} Story State delta。
+{LANGUAGE_RULES}
 
-重要：不要输出完整 Story State。只输出需要 append/upsert/resolve 的增量操作。
-state_context 是从完整 Story State 裁剪出来的有界上下文，仅用于去重、判断伏笔是否已存在、选择 canonical_name。
+不要输出完整 Story State，只输出需要追加或更新的增量。
+目标是维护一份轻量的全书剧情记忆，不要扩写成百科或知识图谱。
 
 <state_context>
 {context_text}
 </state_context>
 
-<batch_summary>
+<batch_summary_group>
 {batch_text}
-</batch_summary>
+</batch_summary_group>
+
+更新原则：
+- main_plot_append 写这一组 batch summaries 应进入全局主线的压缩剧情。
+- main_plot_append 必须有叙事可读性，直接写人物行动、冲突和结果；不要写“这一组 batch summaries 围绕……”或“本次状态更新记录……”。
+- timeline_append 只追加关键剧情事件，不要记录水文。
+- upsert_characters 只更新发生明确状态变化的人物，不要新增只是出场的人。
+- foreshadowing_open_append/foreshadowing_resolve 只处理值得后续追踪的悬念。
+- filler_log_append 只用一句话记录被丢弃的水文类型或内容。
 
 输出 JSON：
-
 {{
   "schema_version": {SCHEMA_VERSION},
-  "batch_index": {batch_index},
-  "main_plot_append": "本批次应追加到主线剧情中的简明叙述",
+  "state_update_index": {json.dumps(state_update_index)},
+  "batch_range": {json.dumps(batch_range, ensure_ascii=False)},
+  "main_plot_append": "用自然叙事写出的全局主线追加内容",
   "timeline_append": [
     {{
-      "event": "事件",
-      "characters": ["人物 canonical_name"],
-      "significance": "重要性",
-      "event_type": "plot|battle|dialogue|travel|reveal|relationship|worldbuilding|foreshadowing|filler",
-      "importance": 1,
-      "source": {{"batch_index": {batch_index}, "chunk_index": 0, "sequence_in_chunk": 1}},
-      "evidence_quote": "不超过40字的证据"
+      "event": "关键剧情事件",
+      "characters": ["核心人物"],
+      "source_chunks": [0]
     }}
   ],
   "upsert_characters": {{
-    "人物 canonical_name": {{
-      "aliases": ["别名、称号"],
-      "status": "最新状态",
-      "goals": "最新目标",
-      "abilities": ["能力/身份"],
-      "development": "追加的人物发展摘要"
+    "人物名": {{
+      "status": "最新状态或处境",
+      "development": "本批造成的人物变化"
     }}
   }},
-  "upsert_character_relations": [
-    {{
-      "from": "人物A canonical_name",
-      "to": "人物B canonical_name",
-      "relation": "当前关系",
-      "change": "本批次变化",
-      "history_append": "关系发展追加摘要"
-    }}
-  ],
-  "upsert_factions": {{
-    "势力 canonical_name": {{
-      "aliases": ["别名"],
-      "status": "最新状态",
-      "members": ["成员 canonical_name"],
-      "goals": "目标",
-      "relations": ["与其他势力关系"],
-      "development": "追加的发展摘要"
-    }}
-  }},
-  "worldbuilding_append": {{
-    "rules": ["规则/体系"],
-    "locations": ["地点"],
-    "items": ["物品"],
-    "other": ["其他设定"]
-  }},
-  "foreshadowing_open_append": ["新增未回收伏笔"],
+  "foreshadowing_open_append": ["新增且值得追踪的伏笔或悬念"],
   "foreshadowing_resolve": [
-    {{"match": "要回收的未回收伏笔关键词", "resolution": "回收说明"}}
+    {{"match": "要回收的伏笔关键词", "resolution": "回收说明"}}
   ],
-  "filler_log_append": ["低价值内容压缩记录"],
-  "entity_aliases_upsert": {{
-    "别名": "canonical_name"
-  }}
+  "filler_log_append": ["被压缩或丢弃的水文概括"]
 }}"""
     return SYSTEM_BASE, user_prompt

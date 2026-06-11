@@ -5,10 +5,11 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>StoryLedger</title>
 <style>
-  @import url('https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
-
   :root {
     color-scheme: dark;
+    --font-ui: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    --font-serif: "Songti SC", "STSong", "SimSun", "Noto Serif CJK SC", serif;
+    --font-mono: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace;
     --bg:       #0e0f11;
     --surface:  #16181c;
     --border:   #242629;
@@ -79,7 +80,7 @@
   body {
     background: var(--bg);
     color: var(--text);
-    font-family: 'JetBrains Mono', monospace;
+    font-family: var(--font-ui);
     font-size: 13px;
     line-height: 1.6;
     min-height: 100vh;
@@ -96,18 +97,56 @@
     display: flex;
     flex-direction: column;
     padding: 24px 0;
+    position: relative;
   }
+  :root[data-sidebar="collapsed"] .sidebar { display: none; }
 
   .logo {
     padding: 0 20px 24px;
     border-bottom: 1px solid var(--border);
-    font-family: 'Noto Serif SC', serif;
+    font-family: var(--font-serif);
     font-size: 15px;
     font-weight: 700;
     color: var(--accent);
     letter-spacing: 0.05em;
   }
-  .logo span { display: block; font-size: 10px; color: var(--muted); font-family: 'JetBrains Mono'; margin-top: 3px; letter-spacing: 0.12em; }
+  .logo span { display: block; font-size: 10px; color: var(--muted); font-family: var(--font-mono); margin-top: 3px; letter-spacing: 0.12em; }
+
+  .sidebar-collapse-btn,
+  .sidebar-open-btn {
+    width: 30px;
+    height: 30px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--text-dim);
+    cursor: pointer;
+    font: inherit;
+    line-height: 1;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: color 0.15s, border-color 0.15s, background 0.15s;
+    z-index: 30;
+  }
+  .sidebar-collapse-btn:hover,
+  .sidebar-open-btn:hover {
+    color: var(--accent);
+    border-color: var(--accent);
+    background: rgba(200,169,110,0.08);
+  }
+  .sidebar-collapse-btn {
+    position: absolute;
+    top: 14px;
+    right: 12px;
+  }
+  .sidebar-open-btn {
+    display: none;
+    position: fixed;
+    top: 14px;
+    left: 14px;
+  }
+  :root[data-sidebar="collapsed"] .sidebar-open-btn { display: inline-flex; }
 
   nav { flex: 1; padding: 16px 0; }
   .nav-item {
@@ -197,7 +236,7 @@
 
   /* ── Common ── */
   .section-title {
-    font-family: 'Noto Serif SC', serif;
+    font-family: var(--font-serif);
     font-size: 18px;
     font-weight: 600;
     color: var(--accent);
@@ -273,7 +312,7 @@
 
   .plot-text {
     color: var(--text);
-    font-family: 'Noto Serif SC', serif;
+    font-family: var(--font-serif);
     font-size: 14px;
     line-height: 1.9;
     white-space: pre-wrap;
@@ -348,6 +387,29 @@
     user-select: none;
   }
   .toolbar-toggle input { accent-color: var(--accent); }
+  .list-pager {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    margin-top: 12px;
+    color: var(--text-dim);
+    font-size: 11px;
+  }
+  .pager-btn {
+    padding: 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--surface);
+    color: var(--text);
+    cursor: pointer;
+    font: inherit;
+  }
+  .pager-btn:disabled {
+    color: var(--muted);
+    cursor: default;
+    opacity: 0.55;
+  }
 
   .list-item {
     background: var(--surface);
@@ -358,19 +420,22 @@
     cursor: text;
     user-select: text;
     transition: border-color 0.15s, background 0.15s;
-    display: flex; gap: 16px; align-items: flex-start;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
   }
   .list-item:hover { border-color: var(--accent); background: rgba(200,169,110,0.04); }
   .list-item-idx {
-    font-size: 11px; color: var(--muted);
-    min-width: 48px; padding-top: 2px;
+    font-size: 11px;
+    color: var(--muted);
+    padding-top: 0;
   }
-  .list-item-body { flex: 1; min-width: 0; }
+  .list-item-body { width: 100%; min-width: 0; }
   .list-item-title { color: var(--text); margin-bottom: 4px; white-space: pre-wrap; line-height: 1.6; overflow-wrap: anywhere; }
   .list-item-extra {
     margin-top: 3px;
     color: var(--muted);
-    font-family: 'JetBrains Mono', monospace;
+    font-family: var(--font-mono);
     font-size: 10px;
     line-height: 1.5;
     word-break: break-all;
@@ -423,7 +488,7 @@
     color: var(--muted); cursor: pointer; font-size: 18px; padding: 0 4px;
   }
   .detail-close:hover { color: var(--text); }
-  .detail-title { font-family: 'Noto Serif SC', serif; font-size: 16px; color: var(--accent); margin-bottom: 20px; }
+  .detail-title { font-family: var(--font-serif); font-size: 16px; color: var(--accent); margin-bottom: 20px; }
 
   .json-block {
     background: var(--bg);
@@ -453,8 +518,11 @@
 <body>
 
 <div class="layout">
+  <button class="sidebar-open-btn" onclick="setSidebarCollapsed(false)" aria-label="展开侧栏" title="展开侧栏">☰</button>
+
   <!-- Sidebar -->
   <div class="sidebar">
+    <button class="sidebar-collapse-btn" onclick="setSidebarCollapsed(true)" aria-label="收起侧栏" title="收起侧栏">‹</button>
     <div class="logo">StoryLedger<span>DASHBOARD</span></div>
     <div class="run-picker">
       <div class="run-label">Novel</div>
@@ -548,27 +616,30 @@
     <div class="page" id="page-batches">
       <div class="section-title">分块摘要</div>
       <div class="list-toolbar">
-        <input class="search-input" placeholder="搜索分块摘要…" oninput="filterList('batch-list', this.value)">
+        <input class="search-input" placeholder="搜索分块摘要…" oninput="setListQuery('batches', this.value)">
       </div>
       <div id="batch-list"><div class="empty">加载中…</div></div>
+      <div id="batch-pager" class="list-pager"></div>
     </div>
 
     <!-- State deltas page -->
     <div class="page" id="page-deltas">
       <div class="section-title">状态增量</div>
       <div class="list-toolbar">
-        <input class="search-input" placeholder="搜索状态增量…" oninput="filterList('delta-list', this.value)">
+        <input class="search-input" placeholder="搜索状态增量…" oninput="setListQuery('deltas', this.value)">
       </div>
       <div id="delta-list"><div class="empty">加载中…</div></div>
+      <div id="delta-pager" class="list-pager"></div>
     </div>
 
     <!-- Raw chunks page, kept for direct links/API compatibility. -->
     <div class="page" id="page-chunks">
       <div class="section-title">原文 Chunk 覆盖</div>
       <div class="list-toolbar">
-        <input class="search-input" placeholder="搜索 chunk / batch…" oninput="filterList('chunk-list', this.value)">
+        <input class="search-input" placeholder="搜索 chunk / batch…" oninput="setListQuery('chunks', this.value)">
       </div>
       <div id="chunk-list"><div class="empty">加载中…</div></div>
+      <div id="chunk-pager" class="list-pager"></div>
     </div>
 
   </div><!-- /main -->
@@ -592,6 +663,13 @@ let deltasData = [];
 let runsData = [];
 let selectedRun = localStorage.getItem('storyledger:selectedRun') || '';
 let showExtraInfo = localStorage.getItem('storyledger:showExtraInfo') === '1';
+const LIST_PAGE_SIZE = 30;
+const listState = {
+  batches: {offset: 0, total: 0, limit: LIST_PAGE_SIZE, query: ''},
+  deltas: {offset: 0, total: 0, limit: LIST_PAGE_SIZE, query: ''},
+  chunks: {offset: 0, total: 0, limit: LIST_PAGE_SIZE, query: ''},
+};
+const listQueryTimers = {};
 
 function apiUrl(path, params = {}) {
   const url = new URL(path, window.location.origin);
@@ -654,11 +732,24 @@ function switchRun(runId) {
   refreshAll();
 }
 
+function resetListState() {
+  Object.values(listState).forEach(state => {
+    state.offset = 0;
+    state.total = 0;
+    state.query = '';
+  });
+  ['batch-pager', 'delta-pager', 'chunk-pager'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = '';
+  });
+}
+
 function resetLoadedData() {
   progressData = null;
   chunksData = [];
   batchesData = [];
   deltasData = [];
+  resetListState();
   const story = document.getElementById('story-content');
   if (story) {
     story.dataset.loaded = '';
@@ -812,12 +903,64 @@ function section(title, content) {
   </div>`;
 }
 
+// ── Paged lists ───────────────────────────────────────────────────────────────
+async function loadPagedList(kind, path, render) {
+  const state = listState[kind];
+  try {
+    const data = await fetch(apiUrl(path, {
+      limit: state.limit,
+      offset: state.offset,
+      q: state.query,
+    })).then(r => r.json());
+    const items = Array.isArray(data) ? data : (data.items || []);
+    state.total = Array.isArray(data) ? items.length : (data.total || 0);
+    state.offset = Array.isArray(data) ? 0 : (data.offset || 0);
+    state.limit = Array.isArray(data) ? LIST_PAGE_SIZE : (data.limit || LIST_PAGE_SIZE);
+    if (kind === 'batches') batchesData = items;
+    if (kind === 'deltas') deltasData = items;
+    if (kind === 'chunks') chunksData = items;
+    render(items);
+    renderListPager(kind);
+  } catch(e) {
+    console.error(e);
+  }
+}
+
+function setListQuery(kind, value) {
+  const state = listState[kind];
+  state.query = value || '';
+  state.offset = 0;
+  clearTimeout(listQueryTimers[kind]);
+  listQueryTimers[kind] = setTimeout(() => reloadList(kind), 180);
+}
+
+function reloadList(kind, offset = listState[kind].offset) {
+  listState[kind].offset = Math.max(0, offset);
+  if (kind === 'batches') return loadBatches();
+  if (kind === 'deltas') return loadDeltas();
+  if (kind === 'chunks') return loadChunks();
+}
+
+function renderListPager(kind) {
+  const state = listState[kind];
+  const pagerId = kind === 'batches' ? 'batch-pager' : kind === 'deltas' ? 'delta-pager' : 'chunk-pager';
+  const el = document.getElementById(pagerId);
+  if (!el) return;
+  const total = state.total || 0;
+  const start = total ? state.offset + 1 : 0;
+  const end = Math.min(state.offset + state.limit, total);
+  const prev = Math.max(0, state.offset - state.limit);
+  const next = state.offset + state.limit;
+  el.innerHTML = `
+    <button class="pager-btn" onclick="reloadList('${kind}', ${prev})" ${state.offset <= 0 ? 'disabled' : ''}>上一页</button>
+    <span>${start}-${end} / ${total}</span>
+    <button class="pager-btn" onclick="reloadList('${kind}', ${next})" ${next >= total ? 'disabled' : ''}>下一页</button>
+  `;
+}
+
 // ── Batches ───────────────────────────────────────────────────────────────────
 async function loadBatches() {
-  try {
-    batchesData = await fetch(apiUrl('/api/batches')).then(r => r.json());
-    renderBatchList(batchesData);
-  } catch(e) {}
+  await loadPagedList('batches', '/api/batches', renderBatchList);
 }
 
 function renderBatchList(data) {
@@ -930,10 +1073,7 @@ function renderBatchDetail(d) {
 
 // ── State Deltas ─────────────────────────────────────────────────────────────
 async function loadDeltas() {
-  try {
-    deltasData = await fetch(apiUrl('/api/deltas')).then(r => r.json());
-    renderDeltaList(deltasData);
-  } catch(e) {}
+  await loadPagedList('deltas', '/api/deltas', renderDeltaList);
 }
 
 function renderDeltaList(data) {
@@ -1014,10 +1154,7 @@ function formatRange(value) {
 }
 // ── Chunks ───────────────────────────────────────────────────────────────────
 async function loadChunks() {
-  try {
-    chunksData = await fetch(apiUrl('/api/chunks')).then(r => r.json());
-    renderChunkList(chunksData);
-  } catch(e) {}
+  await loadPagedList('chunks', '/api/chunks', renderChunkList);
 }
 
 function renderChunkList(data) {
@@ -1096,7 +1233,18 @@ function setTheme(theme) {
   applyTheme(next);
 }
 
+function applySidebarState() {
+  const collapsed = localStorage.getItem('storyledger:sidebarCollapsed') === '1';
+  document.documentElement.dataset.sidebar = collapsed ? 'collapsed' : 'expanded';
+}
+
+function setSidebarCollapsed(collapsed) {
+  localStorage.setItem('storyledger:sidebarCollapsed', collapsed ? '1' : '0');
+  applySidebarState();
+}
+
 // ── Init ──────────────────────────────────────────────────────────────────────
+applySidebarState();
 applyTheme(localStorage.getItem('storyledger:theme') || 'system');
 syncExtraInfoToggle();
 loadRuns();
