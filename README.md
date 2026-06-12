@@ -1,5 +1,10 @@
 # StoryLedger
 
+> **🤖 Vibe Coding 项目声明**  
+> 本项目完全通过 AI 编程（Vibe Coding）生成，非人工手写代码。  
+> 代码由自然语言描述需求、AI 模型自主编写， humans only review & debug.  
+> —— *This is a pure Vibe Coding project, AI-generated, not hand-crafted.*
+
 **长篇小说增量故事线构建器**
 
 自动读取超长篇网络小说，通过分块摘要 → 批次合并 → Story State 更新的 pipeline，逐步提炼结构化剧情数据库，输出 Markdown + JSON 报告。

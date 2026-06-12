@@ -1,0 +1,21 @@
+
+name: storyledger
+version: "1.0"
+
+services:
+  storyledger:
+    build:
+      context: .
+    image: storyledger:latest
+    container_name: storyledger
+    ports:
+      - "27788:27788"
+    env_file:
+      - .env
+    volumes:
+      - ./config.yaml:/app/config.yaml:ro
+      - ./story_storage:/app/story_storage:ro
+      - ./.progress:/app/.progress
+      - ./output:/app/output
+      - ./logs:/app/logs
+    command: ["python", "server.py", "--host", "0.0.0.0", "--port", "27788", "--progress", ".progress"]

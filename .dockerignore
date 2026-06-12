@@ -1,0 +1,17 @@
+.git
+.vscode
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+
+.env
+.progress
+.progress.zip
+progress-*.zip
+logs
+output
+story_storage
+test
+token_trace.md
+upload2ali.sh

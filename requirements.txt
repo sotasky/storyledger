@@ -2,6 +2,7 @@
 
 # Required
 pyyaml>=6.0
+python-dotenv>=1.0.0
 
 # LLM providers (install only what you use)
 anthropic>=0.25.0          # For Claude
